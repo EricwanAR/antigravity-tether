@@ -2,6 +2,8 @@
  * Shared constants for Antigravity Tether (local + remote extensions, daemon, worker).
  */
 
+import { join } from "node:path";
+
 export const PUBLISHER = "ericwanar" as const;
 export const LOCAL_EXTENSION_ID = "ericwanar.antigravity-tether-local" as const;
 export const REMOTE_EXTENSION_ID = "ericwanar.antigravity-tether-remote" as const;
@@ -134,15 +136,22 @@ export function validateRemotePorts(remoteProxyPort: number, tunnelPort: number)
 }
 
 /**
- * Computes the Unix domain socket path for the remote tether daemon.
+ * Computes the per-UID private (0700) runtime directory for the remote tether daemon.
  */
-export function getDaemonSocketPath(uid: number, proxyPort: number): string {
-  return `/tmp/antigravity-tether-${uid}-${proxyPort}.sock`;
+export function getDaemonRuntimeDir(uid: number, baseDir = "/tmp"): string {
+  return join(baseDir, `antigravity-tether-${uid}`);
 }
 
 /**
- * Computes the log file path for the remote tether daemon.
+ * Computes the Unix domain socket path for the remote tether daemon inside its private runtime directory.
  */
-export function getDaemonLogPath(uid: number, proxyPort: number): string {
-  return `/tmp/antigravity-tether-${uid}-${proxyPort}.log`;
+export function getDaemonSocketPath(uid: number, proxyPort: number, baseDir = "/tmp"): string {
+  return join(getDaemonRuntimeDir(uid, baseDir), `daemon-${proxyPort}.sock`);
+}
+
+/**
+ * Computes the log file path for the remote tether daemon inside its private runtime directory.
+ */
+export function getDaemonLogPath(uid: number, proxyPort: number, baseDir = "/tmp"): string {
+  return join(getDaemonRuntimeDir(uid, baseDir), `daemon-${proxyPort}.log`);
 }

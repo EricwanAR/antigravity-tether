@@ -74,10 +74,10 @@ Download both artifacts from Releases:
 
 ```bash
 # 1. Install the local extension on your local machine
-antigravity --install-extension ./antigravity-tether-local-0.2.2.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.3.vsix
 
 # 2. Install the remote extension on your SSH host (or from a connected remote terminal)
-antigravity --install-extension ./antigravity-tether-remote-0.2.2.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.3.vsix
 ```
 
 #### Via Extensions UI
@@ -168,7 +168,7 @@ Interactions:
    - **`Antigravity Tether (Remote)`**: Remote extension lifecycle, mapped tunnel URIs, Machine `http.proxy` management, and streamed logs from the remote daemon.
    - **`Antigravity Tether (Local)`**: Local extension activation, upstream proxy probes, and `local-tunnel-worker` reconnect events.
 2. **Rotating Remote Daemon Log File**:
-   - Path: `/tmp/antigravity-tether-<uid>-<proxyPort>.log` (created with `0600` owner-only permissions).
+   - Path: `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log` (stored inside a per-user `0700` private directory `/tmp/antigravity-tether-<uid>/` with `0600` owner-only file permissions, alongside the daemon socket `daemon-<proxyPort>.sock`).
    - Auto-rotation: Rotates to `.1` (keeping 1 backup) once the file reaches **2 MiB**.
    - Live debug tracing: Switch `antigravityTether.logLevel` to `"debug"` (hot-switchable from the Control Panel without restart) to inspect per-request `/proc` PID or domain routing decisions.
 

@@ -736,6 +736,8 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
           let failProxyWrite = false;
           let failRollbackPortWrite = false;
           let failRestoreProxy = false;
+          let proxyWriteFailed = false;
+          let rollbackPortWriteFailed = false;
           const env = makeEnv({
             "antigravityTether.remoteProxyPort": p1,
             "antigravityTether.tunnelPort": t1,
@@ -761,10 +763,12 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
             onConfigUpdate: async (full, val) => {
               if (failProxyWrite && full === "http.proxy") {
                 failProxyWrite = false;
+                proxyWriteFailed = true;
                 throw new Error("sim-http-proxy-write-fail");
               }
               if (failRollbackPortWrite && full === "antigravityTether.remoteProxyPort" && val === p1) {
                 failRollbackPortWrite = false;
+                rollbackPortWriteFailed = true;
                 throw new Error("sim-rollback-port-write-fail");
               }
               if (failRestoreProxy && full === "http.proxy" && val === undefined) {
@@ -784,7 +788,15 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
           failRollbackPortWrite = true;
           env.globalCfg["antigravityTether.remoteProxyPort"] = p2;
           env.fireConfig();
+          assert.equal(
+            await waitUntil(() => proxyWriteFailed && rollbackPortWriteFailed, 4_000),
+            true,
+            "H3: BOTH failProxyWrite and failRollbackPortWrite hooks must actually fire",
+          );
+          assert.equal(proxyWriteFailed, true, "H3: failProxyWrite hook must actually fire during port switch");
+          assert.equal(rollbackPortWriteFailed, true, "H3: failRollbackPortWrite hook must actually fire during rollback");
           assert.equal(await waitUntil(() => isPortOpen(p1), 3_000), true, "H3: old daemon p1 must be recovered even when rollback cfg.update throws");
+          assert.equal(await waitUntil(async () => !(await isPortOpen(p2)), 3_000), true, "H3: new port p2 must be stopped after rollback");
 
           // M1: Turn autoConfigureHttpProxy false -> recovers ALL 4 fields from v0.2.0 V2 snapshot!
           env.globalCfg["antigravityTether.remoteProxyPort"] = p1;
@@ -842,7 +854,27 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
           extA.activate(envA.ctx);
           assert.equal(await waitUntil(() => isPortOpen(p1)), true, "H1: Window A daemon listening");
 
-          // Window B starts attaching to the SAME shared daemon (coldStart: false) and immediately deactivates (stale gen)
+          // Window B attaches to the SAME shared daemon (coldStart: false); wait deterministically for WELCOME before deactivating
+          let winBWelcomeResolve;
+          const winBWelcomeP = new Promise((res) => {
+            winBWelcomeResolve = res;
+          });
+          const origNetConnect = net.createConnection;
+          net.createConnection = function (...args) {
+            const sock = origNetConnect.apply(this, args);
+            if (typeof args[0] === "string" && args[0].endsWith(".sock")) {
+              let buf = "";
+              const onData = (c) => {
+                buf += c.toString("utf8");
+                if (buf.includes('"type":"WELCOME"')) {
+                  sock.off("data", onData);
+                  winBWelcomeResolve();
+                }
+              };
+              sock.on("data", onData);
+            }
+            return sock;
+          };
           const envB = makeEnv({
             "antigravityTether.remoteProxyPort": p1,
             "antigravityTether.tunnelPort": t1,
@@ -851,7 +883,14 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
           activeMock = envB.mockVscode;
           const extB = loadFreshExt();
           extB.activate(envB.ctx);
-          await new Promise((r) => setTimeout(r, 10));
+          try {
+            await Promise.race([
+              winBWelcomeP,
+              new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for Window B WELCOME")), 3_000)),
+            ]);
+          } finally {
+            net.createConnection = origNetConnect;
+          }
           extB.deactivate();
           await new Promise((r) => setTimeout(r, 200));
           assert.equal(await isPortOpen(p1), true, "H1: cancelling Window B MUST NOT shut down Window A's shared daemon");
@@ -957,7 +996,7 @@ describe("Suite 5 — Deterministic /proc routing (H5), slow-IO logger (M7/L1) &
       assert.equal(resolveProxyRoute("test.googleapis.com", c36.trafficClass, cfg).route, "direct");
 
       // Now verify live http-proxy coalesced wait catches freshly spawned agy during cooldown!
-      let calls = 0;
+      let startedAt = 0;
       let chosenRoute = "";
       const target = http.createServer((_req, res) => {
         res.writeHead(200, { "Content-Length": 2, Connection: "close" });
@@ -969,10 +1008,8 @@ describe("Suite 5 — Deterministic /proc routing (H5), slow-IO logger (M7/L1) &
         getClassifierMode: () => "proc",
         classify: () => "terminal",
         classifyDetailed: () => {
-          calls += 1;
-          // 1st call (acceptSocket) & 2nd call (initial check): cooldownUnverified; 3rd call (after coalesced wait): agy!
-          if (calls <= 2) {
-            return { trafficClass: "terminal", reason: "proc-cooldown-unverified", cooldownUnverified: true, retryAfterMs: 10 };
+          if (Date.now() - startedAt < 25) {
+            return { trafficClass: "terminal", reason: "proc-cooldown-unverified", cooldownUnverified: true, retryAfterMs: 25 };
           }
           return { trafficClass: "ide-agy", pid: 500, reason: "proc-core-pid" };
         },
@@ -988,12 +1025,15 @@ describe("Suite 5 — Deterministic /proc routing (H5), slow-IO logger (M7/L1) &
       const netSrv = net.createServer({ allowHalfOpen: true }, (s) => bridge.acceptSocket(s));
       const proxyPort = await listen(netSrv);
       try {
+        startedAt = Date.now();
         await new Promise<void>((resolveReq) => {
           const s = net.connect(proxyPort, "127.0.0.1");
           s.on("data", () => {});
           s.once("close", () => resolveReq());
           s.write(`GET http://127.0.0.1:${targetPort}/agy HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`);
         });
+        const elapsedMs = Date.now() - startedAt;
+        assert.ok(elapsedMs >= 20, `Coalesced cooldown refresh must wait >= 20ms, elapsed=${elapsedMs}ms`);
         assert.equal(chosenRoute, "tunnel", "Coalesced cooldown refresh must catch newly spawned agy on first request");
       } finally {
         bridge.close();

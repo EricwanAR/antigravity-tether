@@ -7,7 +7,9 @@ import {
   DEFAULT_REMOTE_PROXY_PORT,
   DEFAULT_STANDBY_GRACE_MS,
   DEFAULT_TUNNEL_PORT,
+  ensurePrivateRuntimeDir,
   getDaemonSocketPath,
+  validateSecureSocketPath,
   type RemoteRuntimeConfig,
 } from "@antigravity-tether/shared";
 
@@ -94,8 +96,20 @@ function resolveDefaultWorkerScriptPath(): string {
 
 /**
  * Probes whether an existing Unix Domain Socket has a live listening daemon.
+ * Validates the socket path and its parent directory trust boundary BEFORE connecting.
  */
 export function probeDaemonSocket(socketPath: string, timeoutMs = 150): Promise<boolean> {
+  let state: "missing" | "valid-socket";
+  try {
+    state = validateSecureSocketPath(socketPath, getEffectiveUid(), { allowMissing: true });
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
+
+  if (state === "missing") {
+    return Promise.resolve(false);
+  }
+
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const sock = net.createConnection(socketPath);
@@ -306,6 +320,9 @@ function startEarlyBindAndFork(
               );
             }
           },
+          (probeErr: unknown) => {
+            fail(probeErr instanceof Error ? probeErr : new Error(String(probeErr)));
+          },
         );
         return;
       }
@@ -316,9 +333,20 @@ function startEarlyBindAndFork(
       const addr = server.address();
       const actualProxyPort =
         typeof addr === "object" && addr !== null ? addr.port : remoteProxyPort;
+      const uid = getEffectiveUid();
       const finalSocketPath = explicitSocketPath
         ? initialSocketPath
-        : getDaemonSocketPath(getEffectiveUid(), actualProxyPort);
+        : getDaemonSocketPath(uid, actualProxyPort);
+
+      try {
+        if (!explicitSocketPath) {
+          ensurePrivateRuntimeDir(path.dirname(finalSocketPath), uid);
+        }
+        validateSecureSocketPath(finalSocketPath, uid, { allowMissing: true });
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
 
       const args: string[] = [
         "--daemon",
@@ -487,13 +515,26 @@ export function ensureRemoteDaemon(
   const remoteProxyPort = options.remoteProxyPort ?? DEFAULT_REMOTE_PROXY_PORT;
   const tunnelPort = options.tunnelPort ?? DEFAULT_TUNNEL_PORT;
   const bindHost = options.bindHost ?? "127.0.0.1";
+  const uid = getEffectiveUid();
   const explicitSocketPath = options.socketPath !== undefined;
   const socketPath =
-    options.socketPath ?? getDaemonSocketPath(getEffectiveUid(), remoteProxyPort);
+    options.socketPath ?? getDaemonSocketPath(uid, remoteProxyPort);
   const probeTimeoutMs = options.probeTimeoutMs ?? 150;
 
+  let socketState: "missing" | "valid-socket";
+  try {
+    // Finding #1: Ensure per-UID 0700 private runtime dir for managed default paths,
+    // and enforce strict lstat parent+socket trust boundary for ALL paths before probing/unlinking.
+    if (!explicitSocketPath) {
+      ensurePrivateRuntimeDir(path.dirname(socketPath), uid);
+    }
+    socketState = validateSecureSocketPath(socketPath, uid, { allowMissing: true });
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
+
   // Synchronous check: 0-await cold start path!
-  if (!fs.existsSync(socketPath)) {
+  if (socketState === "missing") {
     return startEarlyBindAndFork(
       options,
       remoteProxyPort,
@@ -514,11 +555,14 @@ export function ensureRemoteDaemon(
       };
     }
 
-    // Stale socket file: remove and perform cold bind + handover
-    try {
-      fs.unlinkSync(socketPath);
-    } catch {
-      // May have been removed concurrently by another window
+    // Re-validate trust boundary immediately before unlinking stale socket
+    const recheck = validateSecureSocketPath(socketPath, uid, { allowMissing: true });
+    if (recheck === "valid-socket") {
+      try {
+        fs.unlinkSync(socketPath);
+      } catch {
+        // May have been removed concurrently by another window
+      }
     }
 
     return startEarlyBindAndFork(

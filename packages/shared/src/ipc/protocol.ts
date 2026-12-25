@@ -226,6 +226,7 @@ export type RemoteExtToDaemonMessage =
       type: "SHUTDOWN";
       requestId?: string;
       reason?: string;
+      onlyIfSoleWindowId?: string;
     }
   | {
       type: "HEARTBEAT";
@@ -278,6 +279,13 @@ export type DaemonToRemoteExtMessage =
       reason: string;
     }
   | {
+      type: "SHUTDOWN_RESULT";
+      requestId?: string;
+      accepted: boolean;
+      activeWindows: number;
+      reason?: string;
+    }
+  | {
       type: "LOG";
       level: LogLevel;
       message: string;
@@ -327,6 +335,7 @@ export type LocalExtToWorkerMessage =
       type: "SHUTDOWN";
       requestId?: string;
       reason?: string;
+      onlyIfSoleWindowId?: string;
     };
 
 export type LocalWorkerToExtMessage =

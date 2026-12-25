@@ -326,6 +326,12 @@ export class DaemonLogger {
   }
 
   private enqueueBounded(level: LogLevel, buf: Buffer): boolean {
+    // Finding #8: Never evict lower-priority queued entries for a single oversized log entry
+    if (buf.length > this.maxQueueBytes) {
+      this.droppedCount += 1;
+      return false;
+    }
+
     if (this.queuedBytes + buf.length <= this.maxQueueBytes) {
       this.queue.push({ level, buf });
       this.queuedBytes += buf.length;
@@ -496,7 +502,24 @@ export class DaemonLogger {
       if (!this.initializedDir) {
         const dir = path.dirname(this.logFilePath);
         if (dir && dir !== ".") {
-          fs.mkdirSync(dir, { recursive: true });
+          let dirStat: fs.Stats | null = null;
+          try {
+            dirStat = fs.lstatSync(dir);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+          if (dirStat === null) {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            dirStat = fs.lstatSync(dir);
+          }
+          if (dirStat.isSymbolicLink()) {
+            throw new Error(`Refusing symlink log parent directory: ${dir}`);
+          }
+          if (!dirStat.isDirectory()) {
+            throw new Error(`Refusing non-directory log parent: ${dir}`);
+          }
         }
         this.initializedDir = true;
       }

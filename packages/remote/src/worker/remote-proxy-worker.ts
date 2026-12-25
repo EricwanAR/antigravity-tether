@@ -17,6 +17,7 @@ import {
   DEFAULT_ROUTING_MODE,
   DEFAULT_STANDBY_GRACE_MS,
   DEFAULT_TUNNEL_PORT,
+  ensurePrivateRuntimeDir,
   generateAuthToken,
   getDaemonLogPath,
   getDaemonSocketPath,
@@ -27,6 +28,7 @@ import {
   sendNdjson,
   tokenToHex,
   validateRemotePorts,
+  validateSecureSocketPath,
   verifyAuthToken,
   type DaemonStatusSnapshot,
   type DaemonToRemoteExtMessage,
@@ -378,6 +380,13 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   }
 
   private createLogger(logPath: string, level: LogLevel): DaemonLogger {
+    if (!this.explicitLogFilePath) {
+      try {
+        ensurePrivateRuntimeDir(path.dirname(logPath), getEffectiveUid());
+      } catch {
+        // Logger's ensureFdSync will record any error safely without throwing in constructor
+      }
+    }
     return new DaemonLogger({
       logFilePath: logPath,
       level,
@@ -619,14 +628,38 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       procCheckDetail = `mode=auto (fallback: domain)${reasonSuffix} · gemini=[${geminiSummary}]`;
     }
 
-    // L3: Inspect actual UDS socket permissions instead of hardcoding "0600"
+    // L3 & Finding #1: Inspect actual runtime dir (0700/owner) and UDS socket (0600/owner) permissions
     let udsModeStr = "unknown";
+    let udsDirNote = "";
     let udsModeStatus: "pass" | "warn" = "pass";
+    const expectedUid = typeof process.getuid === "function" ? process.getuid() : undefined;
     try {
-      const udsStat = fs.statSync(this.socketPath);
+      const dirStat = fs.lstatSync(path.dirname(this.socketPath));
+      const dirMode = dirStat.mode & 0o777;
+      udsDirNote = `, dir=0${dirMode.toString(8).padStart(3, "0")}`;
+      if (
+        dirStat.isSymbolicLink() ||
+        !dirStat.isDirectory() ||
+        (process.platform !== "win32" &&
+          ((typeof expectedUid === "number" && dirStat.uid !== expectedUid) ||
+            (dirMode & 0o077) !== 0))
+      ) {
+        udsModeStatus = "warn";
+      }
+    } catch {
+      udsDirNote = ", dir=missing";
+      udsModeStatus = "warn";
+    }
+    try {
+      const udsStat = fs.lstatSync(this.socketPath);
       const udsMode = udsStat.mode & 0o777;
-      udsModeStr = `0${udsMode.toString(8)}`;
-      if (process.platform !== "win32" && udsMode !== 0o600) {
+      udsModeStr = `0${udsMode.toString(8).padStart(3, "0")}`;
+      if (
+        udsStat.isSymbolicLink() ||
+        !udsStat.isSocket() ||
+        (process.platform !== "win32" &&
+          (udsMode !== 0o600 || (typeof expectedUid === "number" && udsStat.uid !== expectedUid)))
+      ) {
         udsModeStatus = "warn";
       }
     } catch {
@@ -667,7 +700,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         id: "remoteDaemon",
         label: "Remote Tether Daemon (UDS)",
         status: udsModeStatus,
-        detail: `PID ${process.pid} · ${this.socketPath} (${udsModeStr}, ${this.windows.size} window(s))`,
+        detail: `PID ${process.pid} · ${this.socketPath} (${udsModeStr}${udsDirNote}, ${this.windows.size} window(s))`,
       },
       {
         id: "remoteProxy",
@@ -806,14 +839,14 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     // if another daemon already replaced socketPath with a different inode, do NOT call udsServer.close().
     let socketReplacedByAnotherDaemon = false;
     try {
-      if (this.ownedSocketIno !== null && fs.existsSync(this.socketPath)) {
-        const currentIno = fs.statSync(this.socketPath).ino;
+      if (this.ownedSocketIno !== null) {
+        const currentIno = fs.lstatSync(this.socketPath).ino;
         if (currentIno !== this.ownedSocketIno) {
           socketReplacedByAnotherDaemon = true;
         }
       }
     } catch {
-      // Ignore stat race
+      // Ignore stat race / ENOENT
     }
 
     this.httpProxy.close();
@@ -850,14 +883,14 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     // M11: Unlink UDS socket ONLY if its inode still matches the socket THIS daemon created
     if (!socketReplacedByAnotherDaemon) {
       try {
-        if (this.ownedSocketIno !== null && fs.existsSync(this.socketPath)) {
-          const currentIno = fs.statSync(this.socketPath).ino;
-          if (currentIno === this.ownedSocketIno) {
+        if (this.ownedSocketIno !== null) {
+          const stat = fs.lstatSync(this.socketPath);
+          if (!stat.isSymbolicLink() && stat.ino === this.ownedSocketIno) {
             fs.unlinkSync(this.socketPath);
           }
         }
       } catch {
-        // Ignore unlink race
+        // Ignore unlink race / ENOENT
       }
     }
     this.ownedSocketIno = null;
@@ -977,12 +1010,22 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
 
   private startUdsServer(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      const uid = getEffectiveUid();
       try {
-        if (fs.existsSync(this.socketPath)) {
-          fs.unlinkSync(this.socketPath);
+        if (!this.explicitSocketPath) {
+          ensurePrivateRuntimeDir(path.dirname(this.socketPath), uid);
         }
-      } catch {
-        // Ignore stale unlink failure
+        const socketState = validateSecureSocketPath(this.socketPath, uid, { allowMissing: true });
+        if (socketState === "valid-socket") {
+          try {
+            fs.unlinkSync(this.socketPath);
+          } catch {
+            // Ignore stale unlink race
+          }
+        }
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
       }
 
       const server = net.createServer();
@@ -1005,7 +1048,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
           // Best-effort on non-POSIX filesystems
         }
         try {
-          this.ownedSocketIno = fs.statSync(this.socketPath).ino;
+          this.ownedSocketIno = fs.lstatSync(this.socketPath).ino;
         } catch {
           this.ownedSocketIno = null;
         }
@@ -1479,6 +1522,42 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       }
 
       case "SHUTDOWN": {
+        // Finding #3: Atomic sole-window shutdown check so one window can never kill a shared daemon
+        if (msg.onlyIfSoleWindowId !== undefined) {
+          let otherWindowActive = false;
+          for (const winId of this.windows.keys()) {
+            if (winId !== msg.onlyIfSoleWindowId) {
+              otherWindowActive = true;
+              break;
+            }
+          }
+          if (otherWindowActive) {
+            this.logger.info(
+              `Rejected sole-window SHUTDOWN from ${msg.onlyIfSoleWindowId} (${this.windows.size} active windows, reason=${msg.reason ?? "-"})`,
+            );
+            sendNdjson(socket, {
+              type: "SHUTDOWN_RESULT",
+              requestId: msg.requestId,
+              accepted: false,
+              activeWindows: this.windows.size,
+              reason: "other-windows-active",
+            } satisfies DaemonToRemoteExtMessage);
+            return;
+          }
+          sendNdjson(socket, {
+            type: "SHUTDOWN_RESULT",
+            requestId: msg.requestId,
+            accepted: true,
+            activeWindows: this.windows.size,
+          } satisfies DaemonToRemoteExtMessage);
+        } else if (msg.requestId) {
+          sendNdjson(socket, {
+            type: "SHUTDOWN_RESULT",
+            requestId: msg.requestId,
+            accepted: true,
+            activeWindows: this.windows.size,
+          } satisfies DaemonToRemoteExtMessage);
+        }
         void this.shutdown(msg.reason ?? "requested-by-extension", 0);
         break;
       }

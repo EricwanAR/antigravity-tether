@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LocalTunnelWorker } from "../packages/local/src/worker/local-tunnel-worker.ts";
+import { DaemonLogger } from "../packages/remote/src/worker/logger.ts";
 import {
   detectRunningAgyPids,
   ProcClassifier,
 } from "../packages/remote/src/worker/proc-classifier.ts";
 import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-worker.ts";
 import {
+  DEFAULT_PROXY_DOMAINS,
+  DEFAULT_REMOTE_PROXY_PORT,
+  DEFAULT_TUNNEL_PORT,
   NdjsonFramer,
   PROTOCOL_VERSION,
   sendNdjson,
@@ -548,6 +552,285 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       assert.ok(procCheck, "Expected procClassifier check in diagnostics");
       assert.ok(procCheck.detail.includes("gemini=["), `Expected gemini path details, got: ${procCheck.detail}`);
       assert.ok(procCheck.detail.includes(String(process.pid)), `Expected tracked PID ${process.pid} in: ${procCheck.detail}`);
+    } finally {
+      udsSock?.destroy();
+      await daemon.shutdown("test-done");
+      await closeServer(target);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ships exact 11 Google/Antigravity DEFAULT_PROXY_DOMAINS and default ports 17890/17891", () => {
+    assert.equal(DEFAULT_REMOTE_PROXY_PORT, 17890);
+    assert.equal(DEFAULT_TUNNEL_PORT, 17891);
+    assert.equal(DEFAULT_PROXY_DOMAINS.length, 11);
+    for (const required of [
+      "*.googleapis.com",
+      "*.google.com",
+      "*.googleusercontent.com",
+      "*.gstatic.com",
+      "antigravity.google",
+      "*.antigravity.google",
+      "*.gvt1.com",
+      "*.gvt2.com",
+      "*.pki.goog",
+      "googleapis.com",
+      "google.com",
+    ]) {
+      assert.ok(DEFAULT_PROXY_DOMAINS.includes(required), `Missing ${required}`);
+    }
+    assert.equal(DEFAULT_PROXY_DOMAINS.includes("open-vsx.org"), false);
+    assert.equal(DEFAULT_PROXY_DOMAINS.includes("*.open-vsx.org"), false);
+  });
+
+  it("hot-switches routingMode auto <-> domain (domain-manual) and global proxy without restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-domain-mode-"));
+    const socketPath = join(dir, "domain.sock");
+
+    const target = http.createServer((req, res) => {
+      const body = `direct:${req.url ?? "/"}`;
+      res.writeHead(200, { "Content-Length": Buffer.byteLength(body), Connection: "close" });
+      res.end(body);
+    });
+    const targetPort = await listen(target);
+
+    const localProxy = http.createServer((req, res) => {
+      const body = `tunnel:${req.url ?? "/"}`;
+      res.writeHead(200, { "Content-Length": Buffer.byteLength(body), Connection: "close" });
+      res.end(body);
+    });
+    const localProxyPort = await listen(localProxy);
+
+    const classifier = new ProcClassifier();
+    assert.equal(classifier.getMode(), "proc");
+    classifier.registerCorePid(process.pid);
+
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      classifier,
+      idleTimeoutMs: 60_000,
+      bootQueueTimeoutMs: 5_000,
+      pingIntervalMs: 0,
+      config: {
+        routingMode: "auto",
+        proxyAgentTerminal: false,
+        noProxy: [],
+        directDomains: ["direct.override.test"],
+        proxyDomains: ["proxied.domain.test"],
+      },
+    });
+    const worker = new LocalTunnelWorker({
+      localProxy: { host: "127.0.0.1", port: localProxyPort, type: "http" },
+      pingIntervalMs: 0,
+    });
+
+    let udsSock: net.Socket | null = null;
+    try {
+      await daemon.start();
+      const uds = await connectUdsClient(socketPath);
+      udsSock = uds.socket;
+
+      sendNdjson(uds.socket, {
+        type: "HELLO",
+        windowId: "win-domain",
+        pid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+        config: {
+          routingMode: "auto",
+          proxyAgentTerminal: false,
+          noProxy: [],
+          directDomains: ["direct.override.test"],
+          proxyDomains: ["proxied.domain.test"],
+        },
+      });
+      const welcome = await uds.waitFor((m) => m.type === "WELCOME");
+      assert.equal(welcome.type, "WELCOME");
+      await worker.connect({
+        tunnelUri: `http://127.0.0.1:${daemon.tunnelPort}`,
+        tokenHex: welcome.tokenHex,
+      });
+
+      const targetUrl = `http://127.0.0.1:${targetPort}/check`;
+
+      // 1. Auto (/proc) mode: registered IDE PID goes through tunnel
+      const rAuto = await sendProxyGet(daemon.proxyPort, targetUrl);
+      assert.ok(rAuto.body.startsWith("tunnel:"));
+
+      // 2. Switch to manual domain mode -> skips /proc, classifierMode === "domain-manual"
+      sendNdjson(uds.socket, {
+        type: "UPDATE_CONFIG",
+        requestId: "mode-domain",
+        config: { routingMode: "domain" },
+      });
+      const u1 = await uds.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "mode-domain");
+      assert.equal(u1.type, "STATUS_UPDATE");
+      assert.equal(u1.status.classifierMode, "domain-manual");
+      assert.equal(u1.status.routingMode, "domain");
+
+      // Unmatched domain from registered IDE PID now goes DIRECT!
+      const rUnmatchedDirect = await sendProxyGet(daemon.proxyPort, targetUrl);
+      assert.ok(rUnmatchedDirect.body.startsWith("direct:"), `Expected direct in domain-manual, got ${rUnmatchedDirect.body}`);
+
+      // Matched proxyDomains goes through TUNNEL!
+      const rMatchedTunnel = await sendProxyGet(daemon.proxyPort, "http://proxied.domain.test/a");
+      assert.ok(rMatchedTunnel.body.startsWith("tunnel:"), `Expected tunnel for proxyDomains, got ${rMatchedTunnel.body}`);
+
+      // 3. Toggle proxyAgentTerminal=true (Global Proxy in domain mode) -> unmatched goes through TUNNEL
+      sendNdjson(uds.socket, {
+        type: "UPDATE_CONFIG",
+        requestId: "mode-global",
+        config: { proxyAgentTerminal: true },
+      });
+      await uds.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "mode-global");
+
+      const rGlobalTunnel = await sendProxyGet(daemon.proxyPort, targetUrl);
+      assert.ok(rGlobalTunnel.body.startsWith("tunnel:"), `Expected tunnel with global proxy ON, got ${rGlobalTunnel.body}`);
+
+      // directDomains still wins over Global Proxy
+      const { resolveProxyRoute } = await import("../packages/remote/src/worker/http-proxy.ts");
+      assert.equal(resolveProxyRoute("direct.override.test", null, daemon.getStatusSnapshot().config).route, "direct");
+
+      // 4. Switch back to auto -> /proc resumes!
+      sendNdjson(uds.socket, {
+        type: "UPDATE_CONFIG",
+        requestId: "mode-auto-back",
+        config: { routingMode: "auto", proxyAgentTerminal: false },
+      });
+      const u3 = await uds.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "mode-auto-back");
+      assert.equal(u3.type, "STATUS_UPDATE");
+      assert.equal(u3.status.classifierMode, "proc");
+
+      const rAutoBack = await sendProxyGet(daemon.proxyPort, targetUrl);
+      assert.ok(rAutoBack.body.startsWith("tunnel:"), `Expected tunnel after returning to auto /proc, got ${rAutoBack.body}`);
+    } finally {
+      worker.shutdown();
+      udsSock?.destroy();
+      await daemon.shutdown("test-done");
+      await Promise.all([closeServer(target), closeServer(localProxy)]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists 0600 rotating daemon logs, streams LOG over UDS, and hot-toggles debug route logging", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-log-test-"));
+    const socketPath = join(dir, "log.sock");
+    const logFilePath = join(dir, "daemon.log");
+
+    // 1. Direct DaemonLogger rotation + 0600 permissions + ring buffer check
+    const directLogger = new DaemonLogger({
+      logFilePath: join(dir, "rotate.log"),
+      level: "info",
+      maxBytes: 1024,
+      maxRecentEntries: 5,
+    });
+    for (let i = 0; i < 20; i += 1) {
+      directLogger.debug(`ignored-debug-${i}`);
+      directLogger.info(`entry-${i}-${"x".repeat(80)}`);
+    }
+    const rotPath = join(dir, "rotate.log");
+    const rotBackupPath = `${rotPath}.1`;
+    assert.equal(statSync(rotPath).mode & 0o777, 0o600);
+    assert.equal(statSync(rotBackupPath).mode & 0o777, 0o600);
+    assert.equal(directLogger.getRecentLogs().length, 5);
+    assert.ok(directLogger.getRecentLogs().every((e) => e.level === "info"));
+
+    // 2. Daemon integration: UDS LOG streaming, GET_STATUS recentLogs, RUN_DIAGNOSTICS remoteLogFile, hot debug toggle
+    const target = http.createServer((req, res) => {
+      const body = `ok:${req.url ?? "/"}`;
+      res.writeHead(200, { "Content-Length": Buffer.byteLength(body), Connection: "close" });
+      res.end(body);
+    });
+    const targetPort = await listen(target);
+
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      logFilePath,
+      logMaxBytes: 16 * 1024,
+      idleTimeoutMs: 60_000,
+      bootQueueTimeoutMs: 5_000,
+      pingIntervalMs: 0,
+      config: {
+        logLevel: "info",
+        proxyAgentTerminal: false,
+        noProxy: [],
+        directDomains: ["127.0.0.1"],
+        proxyDomains: [],
+      },
+    });
+
+    let udsSock: net.Socket | null = null;
+    try {
+      await daemon.start();
+      const socket = net.createConnection(socketPath);
+      udsSock = socket;
+      const logEvents: Array<Extract<DaemonToRemoteExtMessage, { type: "LOG" }>> = [];
+      const allMsgs: DaemonToRemoteExtMessage[] = [];
+      const framer = new NdjsonFramer({
+        onMessage: (raw) => {
+          const m = raw as DaemonToRemoteExtMessage;
+          allMsgs.push(m);
+          if (m.type === "LOG") {
+            logEvents.push(m);
+          }
+        },
+      });
+      socket.on("data", (c: Buffer) => framer.push(c));
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+
+      sendNdjson(socket, {
+        type: "HELLO",
+        windowId: "win-log",
+        pid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(statSync(logFilePath).mode & 0o777, 0o600);
+
+      // At info level: per-request debug route decision logs MUST NOT be emitted
+      await sendProxyGet(daemon.proxyPort, `http://127.0.0.1:${targetPort}/info-req`);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(logEvents.some((e) => e.level === "debug"), false);
+
+      // Hot-switch logLevel -> "debug"
+      sendNdjson(socket, {
+        type: "UPDATE_CONFIG",
+        requestId: "log-debug",
+        config: { logLevel: "debug" },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      await sendProxyGet(daemon.proxyPort, `http://127.0.0.1:${targetPort}/debug-req`);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.ok(
+        logEvents.some((e) => e.level === "debug" && e.message.includes("127.0.0.1")),
+        "Expected debug route decision LOG event after hot-switching logLevel=debug",
+      );
+
+      // GET_STATUS returns recentLogs & logFilePath
+      sendNdjson(socket, { type: "GET_STATUS", requestId: "status-logs" });
+      await new Promise((r) => setTimeout(r, 40));
+      const statusMsg = allMsgs.find((m) => m.type === "STATUS_UPDATE" && m.requestId === "status-logs");
+      assert.ok(statusMsg && statusMsg.type === "STATUS_UPDATE");
+      assert.equal(statusMsg.status.logFilePath, logFilePath);
+      assert.equal(statusMsg.status.logLevel, "debug");
+      assert.ok(Array.isArray(statusMsg.status.recentLogs) && statusMsg.status.recentLogs.length > 0);
+
+      // RUN_DIAGNOSTICS includes remoteLogFile check
+      sendNdjson(socket, { type: "RUN_DIAGNOSTICS", requestId: "diag-log" });
+      await new Promise((r) => setTimeout(r, 40));
+      const diagMsg = allMsgs.find((m) => m.type === "DIAGNOSTICS_RESULT" && m.requestId === "diag-log");
+      assert.ok(diagMsg && diagMsg.type === "DIAGNOSTICS_RESULT");
+      const logCheck = diagMsg.result.checks.find((c) => c.id === "remoteLogFile");
+      assert.ok(logCheck, "Expected remoteLogFile check in diagnostics");
+      assert.ok(logCheck.detail.includes(logFilePath));
     } finally {
       udsSock?.destroy();
       await daemon.shutdown("test-done");

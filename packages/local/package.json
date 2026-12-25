@@ -3,7 +3,7 @@
   "displayName": "Antigravity Tether (Local)",
   "description": "%description%",
   "publisher": "ericwanar",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "author": "EricwanAR",
   "repository": {
@@ -36,6 +36,11 @@
       {
         "command": "antigravityTether.localStatus",
         "title": "%command.localStatus.title%",
+        "category": "Antigravity Tether"
+      },
+      {
+        "command": "antigravityTether.showLocalLogs",
+        "title": "%command.showLocalLogs.title%",
         "category": "Antigravity Tether"
       }
     ],

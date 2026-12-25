@@ -10,15 +10,22 @@ import {
   CMD_LOCAL_GET_STATUS,
   CMD_LOCAL_NOTIFY_REMOTE_STATE,
   CMD_LOCAL_PROBE_PROXY,
+  CMD_LOCAL_UPDATE_PROXY,
   CMD_OPEN_PANEL,
+  CMD_OPEN_SETTINGS,
   CMD_RECONNECT,
   CMD_RELOAD_WINDOW,
   CMD_REMOTE_SHOW_MENU,
   CMD_RUN_DIAGNOSTICS,
+  CMD_SHOW_LOCAL_LOGS,
+  CMD_SHOW_REMOTE_LOGS,
   CMD_TOGGLE_PROXY_AGENT_TERMINAL,
+  CMD_TOGGLE_ROUTING_MODE,
   CONFIG_SECTION,
   DEFAULT_CONFIG,
+  DEFAULT_LOG_LEVEL,
   DEFAULT_NO_PROXY,
+  DEFAULT_ROUTING_MODE,
   detectAntigravityVersion,
   mergeNoProxy,
   MIN_ANTIGRAVITY_IDE_VERSION,
@@ -35,17 +42,21 @@ import {
   type DiagnosticCheckItem,
   type FullDiagnosticsReport,
   type LocalProbeResult,
+  type LocalProxyConfig,
   type LocalWorkerStatus,
+  type LogLevel,
   type RemoteDiagnosticsResult,
   type RemoteExtToDaemonMessage,
   type RemoteRuntimeConfig,
   type RemoteStateNotification,
+  type RoutingMode,
 } from "@antigravity-tether/shared";
 import { ensureRemoteDaemon, type EnsureRemoteDaemonResult } from "./early-bind.ts";
 import { detectRunningAgyPids } from "./worker/proc-classifier.ts";
 import type {
   createTetherPanel,
   PanelStatePayload,
+  RemoteSettingsUpdate,
   TetherPanelController,
 } from "./panel.ts";
 
@@ -60,6 +71,7 @@ interface LocalGetStatusEnvelope {
   ok?: boolean;
   status?: LocalWorkerStatus;
   lastProbe?: LocalProbeResult | null;
+  probe?: LocalProbeResult | null;
 }
 
 function unwrapLocalStatusResponse(raw: unknown): {
@@ -70,17 +82,19 @@ function unwrapLocalStatusResponse(raw: unknown): {
     return { status: null, lastProbe: null };
   }
   const envelope = raw as LocalGetStatusEnvelope;
+  const rawProbe = envelope.lastProbe ?? envelope.probe;
+  const probe =
+    isRecord(rawProbe) && typeof rawProbe["ok"] === "boolean"
+      ? (rawProbe as unknown as LocalProbeResult)
+      : null;
+
   if (isRecord(envelope.status) && typeof envelope.status["state"] === "string") {
-    const probe =
-      isRecord(envelope.lastProbe) && typeof envelope.lastProbe["ok"] === "boolean"
-        ? (envelope.lastProbe as unknown as LocalProbeResult)
-        : null;
     return { status: envelope.status, lastProbe: probe };
   }
   if (typeof raw["state"] === "string" && isRecord(raw["localProxy"])) {
     return { status: raw as unknown as LocalWorkerStatus, lastProbe: null };
   }
-  return { status: null, lastProbe: null };
+  return { status: null, lastProbe: probe };
 }
 
 function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[]): boolean {
@@ -111,12 +125,25 @@ function loadPanelModule(): PanelModuleExports {
   return req("./panel.js") as PanelModuleExports;
 }
 
+function normalizeRoutingMode(value: unknown): RoutingMode {
+  return value === "domain" ? "domain" : DEFAULT_ROUTING_MODE;
+}
+
+function normalizeLogLevel(value: unknown): LogLevel {
+  if (value === "debug" || value === "info" || value === "warn" || value === "error") {
+    return value;
+  }
+  return DEFAULT_LOG_LEVEL;
+}
+
 function readRuntimeConfig(): RemoteRuntimeConfig {
   const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
   return {
     remoteProxyPort: cfg.get<number>("remoteProxyPort", DEFAULT_CONFIG.remoteProxyPort),
     tunnelPort: cfg.get<number>("tunnelPort", DEFAULT_CONFIG.tunnelPort),
     proxyAgentTerminal: cfg.get<boolean>("proxyAgentTerminal", DEFAULT_CONFIG.proxyAgentTerminal),
+    routingMode: normalizeRoutingMode(cfg.get<string>("routingMode", DEFAULT_ROUTING_MODE)),
+    logLevel: normalizeLogLevel(cfg.get<string>("logLevel", DEFAULT_LOG_LEVEL)),
     remoteIdleTimeoutMinutes: cfg.get<number>(
       "remoteIdleTimeoutMinutes",
       DEFAULT_CONFIG.remoteIdleTimeoutMinutes,
@@ -148,6 +175,7 @@ class RemoteExtensionController implements vscode.Disposable {
   private readonly locale: "en" | "zh";
   private readonly windowId: string = randomUUID();
   private readonly extensionVersion: string;
+  private readonly logger: vscode.LogOutputChannel;
 
   private runtimeConfig: RemoteRuntimeConfig;
   private udsSocket: net.Socket | null = null;
@@ -175,18 +203,30 @@ class RemoteExtensionController implements vscode.Disposable {
     this.locale = resolveLocale(vscode.env.language);
     this.runtimeConfig = initialConfig;
     const pkgJson = context.extension.packageJSON as { version?: unknown } | undefined;
-    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.1.1";
+    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.1.2";
+    this.logger = vscode.window.createOutputChannel("Antigravity Tether (Remote)", { log: true });
+    this.logger.info(
+      `Activating Antigravity Tether (Remote) v${this.extensionVersion} (windowId=${this.windowId}, proxyPort=${initialConfig.remoteProxyPort}, tunnelPort=${initialConfig.tunnelPort})`,
+    );
   }
 
   register(subscriptions: vscode.Disposable[]): void {
     subscriptions.push(
+      this.logger,
       vscode.commands.registerCommand(CMD_REMOTE_SHOW_MENU, () => this.showQuickPickMenu()),
       vscode.commands.registerCommand(CMD_OPEN_PANEL, () => this.openPanel()),
       vscode.commands.registerCommand(CMD_TOGGLE_PROXY_AGENT_TERMINAL, () =>
         this.toggleProxyAgentTerminal(),
       ),
+      vscode.commands.registerCommand(CMD_TOGGLE_ROUTING_MODE, () => this.toggleRoutingMode()),
       vscode.commands.registerCommand(CMD_RUN_DIAGNOSTICS, () => this.runFullDiagnostics(true)),
       vscode.commands.registerCommand(CMD_RECONNECT, () => this.reconnectTunnel()),
+      vscode.commands.registerCommand(CMD_SHOW_REMOTE_LOGS, () => {
+        this.logger.show(true);
+      }),
+      vscode.commands.registerCommand(CMD_OPEN_SETTINGS, (query?: unknown) =>
+        this.openIdeSettings(typeof query === "string" ? query : undefined),
+      ),
       vscode.commands.registerCommand(CMD_DISABLE_AND_CLEANUP, () => this.disableAndCleanup()),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(CONFIG_SECTION)) {
@@ -206,6 +246,9 @@ class RemoteExtensionController implements vscode.Disposable {
         return;
       }
       this.socketPath = bootResult.socketPath;
+      this.logger.info(
+        `Remote daemon ready (coldStart=${bootResult.coldStart}, socketPath=${bootResult.socketPath}, daemonPid=${bootResult.daemonPid ?? "?"}, earlySockets=${bootResult.earlySocketsTransferred})`,
+      );
 
       await this.configureMachineSettings();
       await this.connectToDaemon(bootResult.socketPath);
@@ -213,7 +256,9 @@ class RemoteExtensionController implements vscode.Disposable {
       if (bootResult.coldStart) {
         this.checkColdStartRunningAgy();
       }
-    } catch (_err) {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to initialize remote daemon: ${msg}`);
       this.syncPanelAndLocalState();
       this.scheduleDaemonReconnect();
     }
@@ -259,9 +304,19 @@ class RemoteExtensionController implements vscode.Disposable {
     }
   }
 
+  private openIdeSettings(query?: string): Promise<void> {
+    const filter = query && query.trim().length > 0 ? query.trim() : CONFIG_SECTION;
+    return Promise.resolve(
+      vscode.commands.executeCommand("workbench.action.openSettings", filter),
+    ).then(() => undefined);
+  }
+
   private checkAntigravityIdeVersion(): void {
     const versionResult = detectAntigravityVersion(vscode.env.appRoot, MIN_ANTIGRAVITY_IDE_VERSION);
     if (versionResult.raw !== null && versionResult.parsed !== null && !versionResult.meetsMinimum) {
+      this.logger.warn(
+        `Antigravity IDE version ${versionResult.raw} is below recommended ${versionResult.minRequired}`,
+      );
       void vscode.window.showWarningMessage(
         t(this.locale, "notify.ideVersionTooOld", {
           current: versionResult.raw,
@@ -276,6 +331,7 @@ class RemoteExtensionController implements vscode.Disposable {
     if (runningAgy.length === 0) {
       return;
     }
+    this.logger.info(`Detected pre-existing agy PID(s) on cold start: ${runningAgy.join(", ")}`);
     const reloadLabel = t(this.locale, "notify.action.reloadWindow");
     const dismissLabel = t(this.locale, "notify.action.dismiss");
     void vscode.window
@@ -310,6 +366,7 @@ class RemoteExtensionController implements vscode.Disposable {
     const desiredProxy = `http://127.0.0.1:${this.runtimeConfig.remoteProxyPort}`;
     if (proxyInspect?.globalValue !== desiredProxy) {
       await httpCfg.update("proxy", desiredProxy, vscode.ConfigurationTarget.Global);
+      this.logger.info(`Configured Machine http.proxy = ${desiredProxy}`);
     }
 
     const existingNoProxyRaw = noProxyInspect?.globalValue;
@@ -323,6 +380,7 @@ class RemoteExtensionController implements vscode.Disposable {
     const currentNoProxyArray = Array.isArray(existingNoProxyRaw) ? existingNoProxyRaw : undefined;
     if (!stringArraysEqual(currentNoProxyArray, mergedNoProxyList)) {
       await httpCfg.update("noProxy", mergedNoProxyList, vscode.ConfigurationTarget.Global);
+      this.logger.info(`Updated Machine http.noProxy (${mergedNoProxyList.length} entries)`);
     }
 
     // Auto-write remote.portsAttributes for fixed tunnelPort (silent auto-forward, friendly label)
@@ -342,20 +400,27 @@ class RemoteExtensionController implements vscode.Disposable {
         },
       };
       await remoteCfg.update("portsAttributes", updatedAttrs, vscode.ConfigurationTarget.Global);
+      this.logger.info(`Configured remote.portsAttributes[${portKey}] = silent (${TUNNEL_PORT_LABEL})`);
     }
   }
 
-  private async restoreMachineSettings(): Promise<void> {
+  private async restoreMachineSettings(overridePorts?: {
+    remoteProxyPort: number;
+    tunnelPort: number;
+  }): Promise<void> {
     const httpCfg = vscode.workspace.getConfiguration("http");
     const saved = this.context.globalState.get<SavedHttpSettings>(STATE_KEY_SAVED_HTTP_SETTINGS);
+    const proxyPort = overridePorts?.remoteProxyPort ?? this.runtimeConfig.remoteProxyPort;
+    const tunnelPort = overridePorts?.tunnelPort ?? this.runtimeConfig.tunnelPort;
 
     if (saved) {
       await httpCfg.update("proxy", saved.proxy, vscode.ConfigurationTarget.Global);
       await httpCfg.update("noProxy", saved.noProxy, vscode.ConfigurationTarget.Global);
       await this.context.globalState.update(STATE_KEY_SAVED_HTTP_SETTINGS, undefined);
+      this.logger.info("Restored original Machine http.proxy and http.noProxy settings");
     } else {
       const currentProxy = httpCfg.inspect<string>("proxy")?.globalValue;
-      const expectedManaged = `http://127.0.0.1:${this.runtimeConfig.remoteProxyPort}`;
+      const expectedManaged = `http://127.0.0.1:${proxyPort}`;
       if (currentProxy === expectedManaged) {
         await httpCfg.update("proxy", undefined, vscode.ConfigurationTarget.Global);
       }
@@ -363,7 +428,7 @@ class RemoteExtensionController implements vscode.Disposable {
 
     const remoteCfg = vscode.workspace.getConfiguration("remote");
     const existingAttrs = remoteCfg.get<Record<string, unknown>>("portsAttributes");
-    const portKey = String(this.runtimeConfig.tunnelPort);
+    const portKey = String(tunnelPort);
     if (existingAttrs && isRecord(existingAttrs[portKey])) {
       if (existingAttrs[portKey]["label"] === TUNNEL_PORT_LABEL) {
         const nextAttrs: Record<string, unknown> = { ...existingAttrs };
@@ -417,6 +482,7 @@ class RemoteExtensionController implements vscode.Disposable {
           config: this.runtimeConfig,
         };
         sendNdjson(socket, helloMsg);
+        this.logger.info(`Sent HELLO to remote daemon (${socketPath})`);
         if (this.panel) {
           this.sendStatsSubscription(true);
         }
@@ -441,6 +507,7 @@ class RemoteExtensionController implements vscode.Disposable {
           this.heartbeatTimer = null;
         }
         if (!this.disposed && !this.disabled) {
+          this.logger.warn("Daemon Unix socket closed; scheduling reconnect");
           if (this.remoteStatus) {
             this.remoteStatus = {
               ...this.remoteStatus,
@@ -497,6 +564,24 @@ class RemoteExtensionController implements vscode.Disposable {
     this.reconnectTimer.unref?.();
   }
 
+  private forwardDaemonLog(level: LogLevel, message: string): void {
+    const line = `[daemon] ${message}`;
+    switch (level) {
+      case "debug":
+        this.logger.debug(line);
+        break;
+      case "info":
+        this.logger.info(line);
+        break;
+      case "warn":
+        this.logger.warn(line);
+        break;
+      case "error":
+        this.logger.error(line);
+        break;
+    }
+  }
+
   private handleDaemonMessage(msg: DaemonToRemoteExtMessage): void {
     if ("requestId" in msg && typeof msg.requestId === "string") {
       const pending = this.pendingRequests.get(msg.requestId);
@@ -511,6 +596,9 @@ class RemoteExtensionController implements vscode.Disposable {
       case "WELCOME": {
         this.role = msg.role;
         this.remoteStatus = msg.status;
+        this.logger.info(
+          `Received WELCOME from daemon PID ${msg.daemonPid} (role=${msg.role}, proxy=${msg.proxyPort}, tunnel=${msg.tunnelPort}, classifier=${msg.status.classifierMode})`,
+        );
         if (msg.role === "leader" && msg.tokenHex) {
           this.activeTokenHex = msg.tokenHex;
           void this.establishReverseTunnel(msg.tunnelPort, msg.tokenHex);
@@ -521,6 +609,9 @@ class RemoteExtensionController implements vscode.Disposable {
 
       case "ROLE_ASSIGNED": {
         this.role = msg.role;
+        this.logger.info(
+          `Role updated: ${msg.role} (leader=${msg.leaderWindowId ?? "none"}, reason=${msg.reason ?? "-"})`,
+        );
         if (msg.role === "leader" && msg.tokenHex) {
           this.activeTokenHex = msg.tokenHex;
           const tunnelPort = this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort;
@@ -533,6 +624,7 @@ class RemoteExtensionController implements vscode.Disposable {
       }
 
       case "TUNNEL_LOST": {
+        this.logger.warn(`Tunnel lost: ${msg.reason}`);
         if (this.remoteStatus) {
           this.remoteStatus = {
             ...this.remoteStatus,
@@ -550,15 +642,24 @@ class RemoteExtensionController implements vscode.Disposable {
         break;
       }
 
+      case "LOG": {
+        this.forwardDaemonLog(msg.level, msg.message);
+        break;
+      }
+
       case "SHUTTING_DOWN": {
-        if (!this.disabled && msg.reason !== "user-disabled") {
+        this.logger.info(`Daemon announced shutdown (reason=${msg.reason})`);
+        if (!this.disabled && msg.reason !== "user-disabled" && msg.reason !== "port-reconfigure") {
           this.scheduleDaemonReconnect();
         }
         break;
       }
 
       case "DIAGNOSTICS_RESULT":
+        break;
+
       case "ERROR":
+        this.logger.error(`Daemon IPC error [${msg.code}]: ${msg.message}`);
         break;
     }
   }
@@ -574,7 +675,13 @@ class RemoteExtensionController implements vscode.Disposable {
     let externalUri: vscode.Uri;
     try {
       externalUri = await vscode.env.asExternalUri(localUri);
-    } catch {
+      this.logger.info(
+        `Resolved asExternalUri for tunnel port ${tunnelPort}: ${externalUri.toString(true)}`,
+      );
+    } catch (err) {
+      this.logger.error(
+        `asExternalUri failed for port ${tunnelPort}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       return;
     }
 
@@ -600,6 +707,7 @@ class RemoteExtensionController implements vscode.Disposable {
       try {
         await vscode.commands.executeCommand(CMD_LOCAL_CONNECT_TUNNEL, payload);
         this.missingLocalNotified = false;
+        this.logger.info(`Invoked ${CMD_LOCAL_CONNECT_TUNNEL} successfully (attempt=${attempt + 1})`);
         // Local extension is now guaranteed active: push latest state immediately
         this.lastNotifiedLocalStateKey = null;
         this.syncPanelAndLocalState();
@@ -610,6 +718,7 @@ class RemoteExtensionController implements vscode.Disposable {
         commandMissing = msg.includes("not found") || msg.includes("command");
         const waitMs = retryDelaysMs[attempt];
         if (waitMs === undefined) {
+          this.logger.warn(`Failed to invoke ${CMD_LOCAL_CONNECT_TUNNEL}: ${msg}`);
           break;
         }
         await delay(waitMs);
@@ -650,6 +759,46 @@ class RemoteExtensionController implements vscode.Disposable {
     this.panel?.postState(this.getPanelState());
   }
 
+  private async probeLocalProxyNow(): Promise<LocalProbeResult | null> {
+    try {
+      const probe = await vscode.commands.executeCommand<LocalProbeResult | undefined>(
+        CMD_LOCAL_PROBE_PROXY,
+      );
+      if (probe && typeof probe === "object") {
+        this.localProbe = probe;
+        this.panel?.postState(this.getPanelState());
+        return probe;
+      }
+    } catch (err) {
+      this.logger.warn(
+        `Local proxy probe command failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return null;
+  }
+
+  private async saveLocalProxyFromPanel(config: LocalProxyConfig): Promise<LocalProbeResult | null> {
+    try {
+      const raw = await vscode.commands.executeCommand<unknown>(CMD_LOCAL_UPDATE_PROXY, config);
+      const { status, lastProbe } = unwrapLocalStatusResponse(raw);
+      if (status) {
+        this.localStatus = status;
+      }
+      if (lastProbe) {
+        this.localProbe = lastProbe;
+      }
+      this.logger.info(
+        `Updated local upstream proxy via panel to ${config.type}://${config.host}:${config.port} (ok=${String(lastProbe?.ok ?? "unknown")})`,
+      );
+      this.panel?.postState(this.getPanelState());
+      return lastProbe;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to update local proxy via ${CMD_LOCAL_UPDATE_PROXY}: ${msg}`);
+      return null;
+    }
+  }
+
   private syncPanelAndLocalState(): void {
     if (this.panel) {
       this.panel.postState(this.getPanelState());
@@ -664,6 +813,8 @@ class RemoteExtensionController implements vscode.Disposable {
       tunnelRttMs: this.disabled ? null : (this.remoteStatus?.tunnelRttMs ?? null),
       proxyAgentTerminal: this.runtimeConfig.proxyAgentTerminal,
       classifierMode: this.remoteStatus?.classifierMode,
+      routingMode: this.remoteStatus?.routingMode ?? this.runtimeConfig.routingMode,
+      logLevel: this.remoteStatus?.logLevel ?? this.runtimeConfig.logLevel,
       remoteProxyPort: this.remoteStatus?.proxyPort ?? this.runtimeConfig.remoteProxyPort,
       tunnelPort: this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort,
       disabled: this.disabled,
@@ -723,6 +874,9 @@ class RemoteExtensionController implements vscode.Disposable {
   private async handleConfigurationChanged(): Promise<void> {
     const nextConfig = readRuntimeConfig();
     this.runtimeConfig = nextConfig;
+    this.logger.info(
+      `Configuration changed (routingMode=${nextConfig.routingMode}, proxyAgentTerminal=${nextConfig.proxyAgentTerminal}, logLevel=${nextConfig.logLevel})`,
+    );
 
     if (this.disabled) {
       return;
@@ -742,10 +896,10 @@ class RemoteExtensionController implements vscode.Disposable {
     this.syncPanelAndLocalState();
   }
 
-  private async toggleProxyAgentTerminal(): Promise<void> {
+  private async toggleProxyAgentTerminal(explicitNext?: boolean): Promise<void> {
     const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
     const current = cfg.get<boolean>("proxyAgentTerminal", DEFAULT_CONFIG.proxyAgentTerminal);
-    const next = !current;
+    const next = typeof explicitNext === "boolean" ? explicitNext : !current;
     await cfg.update("proxyAgentTerminal", next, vscode.ConfigurationTarget.Global);
     this.runtimeConfig.proxyAgentTerminal = next;
 
@@ -757,6 +911,145 @@ class RemoteExtensionController implements vscode.Disposable {
     }
 
     this.syncPanelAndLocalState();
+  }
+
+  private async setRoutingMode(mode: RoutingMode): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    await cfg.update("routingMode", mode, vscode.ConfigurationTarget.Global);
+    this.runtimeConfig.routingMode = mode;
+
+    if (this.udsSocket && !this.udsSocket.destroyed) {
+      sendNdjson(this.udsSocket, {
+        type: "UPDATE_CONFIG",
+        config: { routingMode: mode },
+      } satisfies RemoteExtToDaemonMessage);
+    }
+
+    this.syncPanelAndLocalState();
+  }
+
+  private async toggleRoutingMode(): Promise<void> {
+    const current = this.runtimeConfig.routingMode ?? DEFAULT_ROUTING_MODE;
+    const next: RoutingMode = current === "domain" ? "auto" : "domain";
+    await this.setRoutingMode(next);
+  }
+
+  private async setLogLevel(level: LogLevel): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    await cfg.update("logLevel", level, vscode.ConfigurationTarget.Global);
+    this.runtimeConfig.logLevel = level;
+
+    if (this.udsSocket && !this.udsSocket.destroyed) {
+      sendNdjson(this.udsSocket, {
+        type: "UPDATE_CONFIG",
+        config: { logLevel: level },
+      } satisfies RemoteExtToDaemonMessage);
+    }
+
+    this.syncPanelAndLocalState();
+  }
+
+  private async saveRemoteSettings(
+    settings: RemoteSettingsUpdate,
+  ): Promise<{ restarted: boolean }> {
+    const prevProxyPort = this.runtimeConfig.remoteProxyPort;
+    const prevTunnelPort = this.runtimeConfig.tunnelPort;
+    const portsChanged =
+      settings.remoteProxyPort !== prevProxyPort || settings.tunnelPort !== prevTunnelPort;
+
+    const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    await cfg.update("remoteProxyPort", settings.remoteProxyPort, vscode.ConfigurationTarget.Global);
+    await cfg.update("tunnelPort", settings.tunnelPort, vscode.ConfigurationTarget.Global);
+    await cfg.update(
+      "remoteIdleTimeoutMinutes",
+      settings.remoteIdleTimeoutMinutes,
+      vscode.ConfigurationTarget.Global,
+    );
+    await cfg.update(
+      "bootQueueTimeoutMs",
+      settings.bootQueueTimeoutMs,
+      vscode.ConfigurationTarget.Global,
+    );
+    await cfg.update(
+      "autoConfigureHttpProxy",
+      settings.autoConfigureHttpProxy,
+      vscode.ConfigurationTarget.Global,
+    );
+
+    this.runtimeConfig = {
+      ...this.runtimeConfig,
+      ...settings,
+    };
+
+    if (!portsChanged) {
+      if (settings.autoConfigureHttpProxy) {
+        await this.configureMachineSettings();
+      }
+      if (this.udsSocket && !this.udsSocket.destroyed) {
+        sendNdjson(this.udsSocket, {
+          type: "UPDATE_CONFIG",
+          config: this.runtimeConfig,
+        } satisfies RemoteExtToDaemonMessage);
+      }
+      this.syncPanelAndLocalState();
+      return { restarted: false };
+    }
+
+    // Ports changed: cleanly restart daemon on new ports, update Machine settings & reconnect tunnel
+    this.logger.info(
+      `Remote ports changed (${prevProxyPort}/${prevTunnelPort} -> ${settings.remoteProxyPort}/${settings.tunnelPort}); restarting daemon`,
+    );
+
+    if (prevTunnelPort !== settings.tunnelPort) {
+      const remoteCfg = vscode.workspace.getConfiguration("remote");
+      const existingAttrs = remoteCfg.get<Record<string, unknown>>("portsAttributes");
+      const oldKey = String(prevTunnelPort);
+      if (existingAttrs && isRecord(existingAttrs[oldKey]) && existingAttrs[oldKey]["label"] === TUNNEL_PORT_LABEL) {
+        const nextAttrs: Record<string, unknown> = { ...existingAttrs };
+        delete nextAttrs[oldKey];
+        await remoteCfg.update(
+          "portsAttributes",
+          Object.keys(nextAttrs).length > 0 ? nextAttrs : undefined,
+          vscode.ConfigurationTarget.Global,
+        );
+      }
+    }
+
+    try {
+      await vscode.commands.executeCommand(CMD_LOCAL_DISCONNECT_TUNNEL, {
+        remoteWindowId: this.windowId,
+        reason: "port-reconfigure",
+      });
+    } catch {
+      // Ignore if local extension isn't available
+    }
+
+    if (this.udsSocket && !this.udsSocket.destroyed) {
+      sendNdjson(this.udsSocket, {
+        type: "SHUTDOWN",
+        reason: "port-reconfigure",
+      } satisfies RemoteExtToDaemonMessage);
+      this.udsSocket.end();
+      this.udsSocket.destroy();
+      this.udsSocket = null;
+    }
+
+    await delay(150);
+
+    const bootRes = await ensureRemoteDaemon({
+      remoteProxyPort: this.runtimeConfig.remoteProxyPort,
+      tunnelPort: this.runtimeConfig.tunnelPort,
+      bootQueueTimeoutMs: this.runtimeConfig.bootQueueTimeoutMs,
+      config: this.runtimeConfig,
+    });
+    this.socketPath = bootRes.socketPath;
+
+    if (this.runtimeConfig.autoConfigureHttpProxy) {
+      await this.configureMachineSettings();
+    }
+    await this.connectToDaemon(bootRes.socketPath);
+    this.syncPanelAndLocalState();
+    return { restarted: true };
   }
 
   private async reconnectTunnel(): Promise<void> {
@@ -806,6 +1099,7 @@ class RemoteExtensionController implements vscode.Disposable {
 
     this.disabled = true;
     this.stopTimers();
+    this.logger.info("Disabling Antigravity Tether and restoring managed settings");
 
     await this.restoreMachineSettings();
 
@@ -843,7 +1137,7 @@ class RemoteExtensionController implements vscode.Disposable {
     let localProbe: LocalProbeResult | null = null;
     let localWorkerStatus: LocalWorkerStatus | null = null;
 
-    // 1. Remote daemon diagnostics + live status
+    // 1. Remote daemon diagnostics + live status (including recentLogs tail)
     if (this.udsSocket && !this.udsSocket.destroyed) {
       try {
         const diagMsg = await this.sendDaemonRequest({ type: "RUN_DIAGNOSTICS" }, 5_000);
@@ -864,7 +1158,7 @@ class RemoteExtensionController implements vscode.Disposable {
       }
     }
 
-    // Augment remote checks with VS Code http.proxy setting & terminal env inspection
+    // Augment remote checks with VS Code http.proxy setting
     const httpProxyVal = vscode.workspace.getConfiguration("http").get<string>("proxy") ?? null;
     const expectedProxy = `http://127.0.0.1:${this.runtimeConfig.remoteProxyPort}`;
     const envProxy =
@@ -874,32 +1168,22 @@ class RemoteExtensionController implements vscode.Disposable {
       process.env["https_proxy"] ??
       null;
 
-    const extraChecks: DiagnosticCheckItem[] = [
-      {
-        id: "httpProxySetting",
-        label: t(this.locale, "diag.check.httpProxySetting"),
-        status: httpProxyVal === expectedProxy ? "pass" : "warn",
-        detail:
-          httpProxyVal === expectedProxy
-            ? `http.proxy = ${httpProxyVal}`
-            : `http.proxy is "${httpProxyVal ?? "(unset)"}" (expected ${expectedProxy})`,
-      },
-      {
-        id: "terminalEnv",
-        label: t(this.locale, "diag.check.terminalEnv"),
-        status: "pass",
-        detail: envProxy
-          ? `Proxy env detected (${envProxy}); terminal proxy toggle is ${this.runtimeConfig.proxyAgentTerminal ? "ON" : "OFF"}`
-          : `No forced terminal proxy env; terminal proxy toggle is ${this.runtimeConfig.proxyAgentTerminal ? "ON" : "OFF"}`,
-      },
-    ];
+    const httpProxyCheck: DiagnosticCheckItem = {
+      id: "httpProxySetting",
+      label: t(this.locale, "diag.check.httpProxySetting"),
+      status: httpProxyVal === expectedProxy ? "pass" : "warn",
+      detail:
+        httpProxyVal === expectedProxy
+          ? `http.proxy = ${httpProxyVal}`
+          : `http.proxy is "${httpProxyVal ?? "(unset)"}" (expected ${expectedProxy})`,
+    };
 
     if (remoteDiagnostics) {
       remoteDiagnostics = {
         ...remoteDiagnostics,
         httpProxySetting: httpProxyVal,
         envProxyConfigured: Boolean(envProxy),
-        checks: [...remoteDiagnostics.checks, ...extraChecks],
+        checks: [...remoteDiagnostics.checks, httpProxyCheck],
       };
     } else {
       remoteDiagnostics = {
@@ -921,7 +1205,7 @@ class RemoteExtensionController implements vscode.Disposable {
             status: "fail",
             detail: `Daemon UDS unreachable (${this.socketPath ?? "not initialized"})`,
           },
-          ...extraChecks,
+          httpProxyCheck,
         ],
       };
     }
@@ -1010,16 +1294,34 @@ class RemoteExtensionController implements vscode.Disposable {
         }
         await this.refreshLocalStatus();
       },
-      onToggleTerminalProxy: () => this.toggleProxyAgentTerminal(),
+      onToggleTerminalProxy: (next) => this.toggleProxyAgentTerminal(next),
+      onSetRoutingMode: (mode) => this.setRoutingMode(mode),
+      onSetLogLevel: (level) => this.setLogLevel(level),
+      onSaveLocalProxy: (cfg) => this.saveLocalProxyFromPanel(cfg),
+      onProbeLocalProxy: () => this.probeLocalProxyNow(),
+      onSaveRemoteSettings: (settings) => this.saveRemoteSettings(settings),
       onReconnect: () => this.reconnectTunnel(),
-      onRunDiagnostics: async () => {
-        await this.runFullDiagnostics(false);
-      },
+      onRunDiagnostics: () => this.runFullDiagnostics(false),
       onCopyDiagnosticsReport: async () => {
         const report = this.lastDiagnostics ?? (await this.runFullDiagnostics(false));
-        await vscode.env.clipboard.writeText(JSON.stringify(report, null, 2));
-        void vscode.window.showInformationMessage(t(this.locale, "notify.reportCopied"));
+        const exportPayload = {
+          ...report,
+          logFilePath: report.remoteStatus?.logFilePath ?? null,
+          recentLogs: report.remoteStatus?.recentLogs ?? [],
+        };
+        await vscode.env.clipboard.writeText(JSON.stringify(exportPayload, null, 2));
       },
+      onShowRemoteLogs: async () => {
+        this.logger.show(true);
+      },
+      onShowLocalLogs: async () => {
+        try {
+          await vscode.commands.executeCommand(CMD_SHOW_LOCAL_LOGS);
+        } catch {
+          void vscode.window.showWarningMessage(t(this.locale, "notify.missingLocalExt"));
+        }
+      },
+      onOpenSettings: (query) => this.openIdeSettings(query),
       onDisableAndCleanup: () => this.disableAndCleanup(),
       onDispose: () => {
         this.panel = null;
@@ -1054,6 +1356,14 @@ class RemoteExtensionController implements vscode.Disposable {
         action: () => this.toggleProxyAgentTerminal(),
       },
       {
+        label: `$(git-branch) ${
+          this.runtimeConfig.routingMode === "domain"
+            ? t(this.locale, "hover.switchToAuto")
+            : t(this.locale, "hover.switchToDomain")
+        }`,
+        action: () => this.toggleRoutingMode(),
+      },
+      {
         label: `$(pulse) ${t(this.locale, "quickPick.runDiagnostics")}`,
         description: t(this.locale, "quickPick.runDiagnosticsDesc"),
         action: async () => {
@@ -1067,6 +1377,12 @@ class RemoteExtensionController implements vscode.Disposable {
         action: () => this.reconnectTunnel(),
       },
       {
+        label: `$(output) ${t(this.locale, "hover.showRemoteLogs")}`,
+        action: () => {
+          this.logger.show(true);
+        },
+      },
+      {
         label: `$(settings-gear) ${t(this.locale, "quickPick.configureLocalProxy")}`,
         description: t(this.locale, "quickPick.configureLocalProxyDesc"),
         action: async () => {
@@ -1076,6 +1392,10 @@ class RemoteExtensionController implements vscode.Disposable {
             void vscode.window.showWarningMessage(t(this.locale, "notify.missingLocalExt"));
           }
         },
+      },
+      {
+        label: `$(gear) ${t(this.locale, "hover.openSettings")}`,
+        action: () => this.openIdeSettings(),
       },
       {
         label: `$(trash) ${t(this.locale, "quickPick.disableAndCleanup")}`,
@@ -1100,6 +1420,11 @@ class RemoteExtensionController implements vscode.Disposable {
       role: this.role,
       windowId: this.windowId,
       remoteStatus: this.remoteStatus,
+      runtimeConfig: {
+        ...this.runtimeConfig,
+        directDomains: [...this.runtimeConfig.directDomains],
+        proxyDomains: [...this.runtimeConfig.proxyDomains],
+      },
       localStatus: this.localStatus,
       localProbe: this.localProbe,
       diagnostics: this.lastDiagnostics,

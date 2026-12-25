@@ -3,7 +3,7 @@
   "displayName": "Antigravity Tether (Remote)",
   "description": "%description%",
   "publisher": "ericwanar",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "author": "EricwanAR",
   "repository": {
@@ -39,6 +39,11 @@
         "category": "Antigravity Tether"
       },
       {
+        "command": "antigravityTether.toggleRoutingMode",
+        "title": "%cmd.toggleRoutingMode%",
+        "category": "Antigravity Tether"
+      },
+      {
         "command": "antigravityTether.runDiagnostics",
         "title": "%cmd.runDiagnostics%",
         "category": "Antigravity Tether"
@@ -46,6 +51,16 @@
       {
         "command": "antigravityTether.reconnect",
         "title": "%cmd.reconnect%",
+        "category": "Antigravity Tether"
+      },
+      {
+        "command": "antigravityTether.showRemoteLogs",
+        "title": "%cmd.showRemoteLogs%",
+        "category": "Antigravity Tether"
+      },
+      {
+        "command": "antigravityTether.openSettings",
+        "title": "%cmd.openSettings%",
         "category": "Antigravity Tether"
       },
       {
@@ -73,11 +88,33 @@
           "scope": "machine",
           "description": "%config.tunnelPort%"
         },
+        "antigravityTether.routingMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "domain"
+          ],
+          "default": "auto",
+          "scope": "machine",
+          "description": "%config.routingMode%"
+        },
         "antigravityTether.proxyAgentTerminal": {
           "type": "boolean",
           "default": false,
           "scope": "machine",
           "description": "%config.proxyAgentTerminal%"
+        },
+        "antigravityTether.logLevel": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "scope": "machine",
+          "description": "%config.logLevel%"
         },
         "antigravityTether.remoteIdleTimeoutMinutes": {
           "type": "integer",
@@ -122,8 +159,9 @@
             "*.gstatic.com",
             "antigravity.google",
             "*.antigravity.google",
-            "open-vsx.org",
-            "*.open-vsx.org",
+            "*.gvt1.com",
+            "*.gvt2.com",
+            "*.pki.goog",
             "googleapis.com",
             "google.com"
           ],

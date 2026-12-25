@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.md)
 
-**Antigravity Tether** is a pure TypeScript / Node.js reverse proxy tunnel extension suite for **Antigravity IDE (`>= 2.6.0`)** over Remote-SSH. Without ever touching `~/.ssh/config` or patching any IDE binaries, it bridges your local proxy to remote SSH development hosts so `agy` and IDE core services work reliably behind restricted networks—while keeping remote Agent terminal traffic direct at full server bandwidth by default.
+**Antigravity Tether** is a pure TypeScript / Node.js reverse proxy tunnel extension suite for **Antigravity IDE (`>= 2.6.0`)** over Remote-SSH. Without ever touching `~/.ssh/config` or patching any IDE binaries, it bridges your local proxy to remote SSH development hosts so `agy` and IDE core services work reliably behind restricted networks—while keeping Agent commands and regular terminals direct at full server bandwidth by default.
 
 ---
 
@@ -21,11 +21,11 @@
   - `activationEvents: ["*"]` with **0-await synchronous bind + `SCM_RIGHTS` FD handover** ensures the remote proxy port is listening immediately on startup.
   - **Boot Hold Queue (`12s` default)** holds early requests while the tunnel handshake finishes instead of failing fast, then drains seamlessly once connected.
   - Detached remote daemon automatically exits after **15 minutes of idle time** and supports **multi-window Leader / Standby millisecond failover**.
-- **Linux `/proc` Process-Aware Routing & Zero-Restart Hot Toggle**
-  - Inspects `/proc` on Linux to classify connecting process trees, with zero-restart hot toggling via `proxyAgentTerminal` (default `false`):
-    - `agy` and IDE core traffic route through the reverse tunnel;
-    - Agent terminal commands (`curl`, `pip`, `git`, `huggingface-cli`, etc.) stay direct at full server bandwidth;
-    - Automatically falls back to domain-whitelist routing (`proxyDomains` / `directDomains`) in restricted `/proc` (`hidepid` / hardened container) environments.
+- **Linux `/proc` Process-Aware Routing, Manual Domain Mode & Zero-Restart Hot Toggle**
+  - Supports hot-switchable `routingMode`: default `auto` prefers Linux `/proc` PID-tree classification (including `realpath`-canonicalized symlinked `~/.gemini` mounts) with automatic domain fallback in restricted containers; `domain` skips `/proc` I/O and routes strictly by domain rules.
+  - Supports zero-restart hot toggling via `proxyAgentTerminal` (**Proxy Agent Commands**, default `false`):
+    - In `/proc` mode: `agy` and IDE core traffic route through the tunnel, while shell commands spawned by `agy`/Agent (`curl`, `pip`, `git`, `huggingface-cli`, etc.) stay direct at full server bandwidth (regular integrated terminals do not use the proxy by default).
+    - In domain mode (manual or fallback): `proxyDomains` route through the tunnel, and `proxyAgentTerminal` acts as a **Global Proxy** toggle for all other unmatched domains.
 - **Fixed Tunnel Port & Multi-Server URI Mapping**
   - Uses a fixed remote `tunnelPort` (`17891`, never random) with automatic `remote.portsAttributes` (`"Antigravity Tether Tunnel"`, `onAutoForward: "silent"`) to suppress port-forwarding popups, and accurately parses mapped local URIs across multiple simultaneous SSH servers.
 
@@ -44,9 +44,9 @@
 |           │  HTTP / SOCKS5                       |         |           ├─ 0-await Bind + SCM_RIGHTS FD Handover       |
 |           ▼                                      |         |           ├─ Local Proxy Listener (:17890)               |
 |  [Local Proxy 127.0.0.1:7890]                    |         |           ├─ Boot Hold Queue (12s)                       |
-|           ▲                                      |         |           ├─ /proc Process Classifier (or Domain Fallback)|
+|           ▲                                      |         |           ├─ /proc Classifier or Domain Mode             |
 |           │                                      |         |           │   ├─ agy / IDE Core ──► Tunnel               |
-|           └────────────── Single-TCP Binary Mux ◄══════════╪═══════════╡   └─ Agent Terminal ──► Direct (hot toggle)  |
+|           └────────────── Single-TCP Binary Mux ◄══════════╪═══════════╡   └─ Agent Commands ──► Direct (hot toggle)  |
 |                           via asExternalUri      |  SSH    |           └─ Fixed Tunnel Listener (:17891, silent)      |
 |                           (ATTH Mux, ~100 MB/s)  | Forward |                                                          |
 +--------------------------------------------------+         +----------------------------------------------------------+
@@ -73,10 +73,10 @@ Download both artifacts from Releases:
 
 ```bash
 # 1. Install the local extension on your local machine
-antigravity --install-extension ./antigravity-tether-local-0.1.0.vsix
+antigravity --install-extension ./antigravity-tether-local-0.1.2.vsix
 
 # 2. Install the remote extension on your SSH host (or from a connected remote terminal)
-antigravity --install-extension ./antigravity-tether-remote-0.1.0.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.1.2.vsix
 ```
 
 #### Via Extensions UI
@@ -108,47 +108,79 @@ All settings live under the `antigravityTether.*` namespace:
 | :--- | :--- | :--- | :--- |
 | `antigravityTether.remoteProxyPort` | `number` | `17890` | Localhost HTTP proxy port on the remote host (written to Machine `http.proxy`). |
 | `antigravityTether.tunnelPort` | `number` | `17891` | Fixed remote tunnel port, auto-configured as silent (`"Antigravity Tether Tunnel"`). |
-| `antigravityTether.proxyAgentTerminal` | `boolean` | `false` | Route Agent terminal commands through the tunnel. Hot-toggleable without restart; `false` keeps `curl`/`pip`/`git`/`huggingface-cli` direct. |
+| `antigravityTether.routingMode` | `"auto" \| "domain"` | `"auto"` | Traffic classification mode: `auto` prefers Linux `/proc` PID-tree classification with domain fallback; `domain` skips `/proc` and routes strictly via `proxyDomains` / `directDomains` (with `proxyAgentTerminal` acting as the Global Proxy toggle). |
+| `antigravityTether.proxyAgentTerminal` | `boolean` | `false` | **Proxy Agent Commands** (hot-toggleable without restart). Normal integrated terminals do not use the proxy by default; in `/proc` mode this controls shell commands spawned by `agy`/Agent (`curl`/`pip`/`git`/`huggingface-cli`); in domain mode it acts as a **Global Proxy** toggle. |
+| `antigravityTether.logLevel` | `"debug" \| "info" \| "warn" \| "error"` | `"info"` | Hot-switchable remote daemon log level (`debug` logs per-request `/proc` or domain routing decisions). |
 | `antigravityTether.remoteIdleTimeoutMinutes` | `number` | `15` | Minutes of idle time after all remote windows disconnect before the daemon exits. |
 | `antigravityTether.bootQueueTimeoutMs` | `number` | `12000` | Maximum time (ms) the Boot Hold Queue buffers early requests while the tunnel connects. |
 | `antigravityTether.autoConfigureHttpProxy` | `boolean` | `true` | Automatically manage Machine-level `http.proxy` and `NO_PROXY` bypass entries. |
 | `antigravityTether.directDomains` | `string[]` | `[]` | Domains that always bypass the tunnel (supports `*.example.com` wildcards). |
-| `antigravityTether.proxyDomains` | `string[]` | See below | Domains routed through the tunnel in domain-whitelist or `/proc`-fallback mode. |
+| `antigravityTether.proxyDomains` | `string[]` | See below | Domains routed through the tunnel in domain mode (manual or `/proc` fallback). |
 
-**Default `proxyDomains`**:
-`*.googleapis.com`, `*.google.com`, `*.googleusercontent.com`, `*.gstatic.com`, `antigravity.google`, `*.antigravity.google`, `open-vsx.org`, `*.open-vsx.org`, `googleapis.com`, `google.com`.
+**Default `proxyDomains` (11 Google / Antigravity core entries)**:
+`*.googleapis.com`, `*.google.com`, `*.googleusercontent.com`, `*.gstatic.com`, `antigravity.google`, `*.antigravity.google`, `*.gvt1.com`, `*.gvt2.com`, `*.pki.goog`, `googleapis.com`, `google.com`.
+> Note: `open-vsx.org` / `*.open-vsx.org` is no longer forced in the default list; add it manually to `antigravityTether.proxyDomains` if your network requires proxying Open VSX.
 
 **Default `NO_PROXY` bypass entries**:
 `localhost`, `127.0.0.1`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `*.local`.
 
 ---
 
-## Commands, Status Bar & Troubleshooting
+## Status Bar, Control Panel & Commands
+
+### Bottom-Left Status Bar & Control Panel UX
+
+The bottom-left status bar uses a compact **`Agy Tether:`** prefix reflecting live state:
+- `Agy Tether: agy` (`/proc` mode, proxying `agy` / IDE core only)
+- `Agy Tether: domain` (domain mode, routing by whitelist)
+- `Agy Tether: all` (Proxy Agent Commands / Global Proxy enabled)
+- `Agy Tether: standby` (multi-window standby role)
+- `Agy Tether: local proxy down` (local upstream proxy unreachable)
+
+Interactions:
+- **Hover**: Opens a compact shortcut menu anchored right above the status bar for quick toggling, switching between `/proc` and domain mode, reconnecting, running diagnostics, opening remote/local logs, or jumping to IDE Settings.
+- **Left-Click**: Opens the **Antigravity Tether Control Panel** directly, providing inline local/remote settings, routing mode and log level switches, live traffic breakdown, health diagnostics, and one-click IDE Settings navigation.
 
 ### Commands
 
 | Command ID | Description |
 | :--- | :--- |
-| `antigravityTether.openPanel` | Open the Antigravity Tether control panel (tunnel state, RTT, traffic counters, classifier mode). |
-| `antigravityTether.toggleProxyAgentTerminal` | **Zero-restart hot toggle** for routing Agent terminal commands through the tunnel vs. direct. |
+| `antigravityTether.openPanel` | Open the Antigravity Tether Control Panel (overview, inline settings, live traffic, diagnostics). |
+| `antigravityTether.toggleProxyAgentTerminal` | **Zero-restart hot toggle** for **Proxy Agent Commands** (acts as **Global Proxy** in domain mode). |
+| `antigravityTether.toggleRoutingMode` | Hot-switch routing mode between `auto` (prefer `/proc`) and `domain`. |
 | `antigravityTether.runDiagnostics` | Run built-in end-to-end diagnostics (IDE version check, local proxy probe, tunnel connectivity, `/proc` access, Machine `http.proxy`). |
 | `antigravityTether.reconnect` | Force reconnect the reverse tunnel. |
 | `antigravityTether.configureLocalProxy` | Interactive prompt to configure local proxy host, port, and protocol. |
 | `antigravityTether.localStatus` | Open the local status panel to inspect local proxy probe results, tunnel status, and IDE version. |
+| `antigravityTether.showRemoteLogs` | Open the `Antigravity Tether (Remote)` Output channel for live remote extension and daemon logs. |
+| `antigravityTether.showLocalLogs` | Open the `Antigravity Tether (Local)` Output channel for live local extension and tunnel worker logs. |
+| `antigravityTether.openSettings` | Open IDE Settings filtered to `antigravityTether`. |
 | `antigravityTether.disableAndCleanup` | One-click disable: removes managed Machine `http.proxy` settings and shuts down the remote daemon cleanly. |
 
-### Status Bar
+---
 
-The status bar item displays live tunnel connectivity, Leader/Standby role, and Agent terminal proxy state. Click it at any time to open the control panel.
+## Logging & Troubleshooting
+
+### Dual-Track Logging
+
+1. **VS Code Output Channels (Live Streaming)**:
+   - **`Antigravity Tether (Remote)`**: Remote extension lifecycle, mapped tunnel URIs, Machine `http.proxy` management, and streamed logs from the remote daemon.
+   - **`Antigravity Tether (Local)`**: Local extension activation, upstream proxy probes, and `local-tunnel-worker` reconnect events.
+2. **Rotating Remote Daemon Log File**:
+   - Path: `/tmp/antigravity-tether-<uid>-<proxyPort>.log` (created with `0600` owner-only permissions).
+   - Auto-rotation: Rotates to `.1` (keeping 1 backup) once the file reaches **2 MiB**.
+   - Live debug tracing: Switch `antigravityTether.logLevel` to `"debug"` (hot-switchable from the Control Panel without restart) to inspect per-request `/proc` PID or domain routing decisions.
 
 ### Troubleshooting
 
 1. **Cold-start `agy` reload hint**:
    On the very first connection to a remote host, `agy` may launch before Machine-level `http.proxy` is written. If prompted, click **Reload Window** (or run `Developer: Reload Window`) once so `agy` picks up `http.proxy`. Subsequent sessions connect automatically without reloading.
 2. **Local proxy unreachable**:
-   Run `antigravityTether.runDiagnostics` to verify whether your local proxy (default `127.0.0.1:7890`) is reachable, or use `antigravityTether.configureLocalProxy` to update host/port/type.
+   Run `antigravityTether.runDiagnostics` to verify whether your local proxy (default `127.0.0.1:7890`) is reachable, or update host/port/protocol inline in the Control Panel or via `antigravityTether.configureLocalProxy`.
 3. **Restricted `/proc` environments (`hidepid` / containers)**:
-   When `/proc` process inspection is restricted, the daemon automatically switches to domain-whitelist fallback (`proxyDomains` / `directDomains`) and reports the active classifier mode in the panel and diagnostics output.
+   When `/proc` process inspection is restricted, the daemon automatically switches to domain-whitelist fallback (`proxyDomains` / `directDomains`) and reports the active classifier mode in the Control Panel and diagnostics output.
+4. **Symlinked `.gemini` directories (e.g. Docker persistent mounts)**:
+   If `~/.gemini` is symlinked to a persistent volume (such as `~/.gemini -> /mnt/persist/.gemini`), the `/proc` classifier automatically canonicalizes paths via `realpath` so `agy` processes are recognized accurately without extra configuration.
 
 ---
 

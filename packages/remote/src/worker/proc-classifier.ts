@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ClassifierMode } from "@antigravity-tether/shared";
+import type { ClassifierMode, RoutingMode } from "@antigravity-tether/shared";
 
 export type TrafficClass = "ide-agy" | "terminal";
 
@@ -16,6 +16,7 @@ export interface ProcClassifierOptions {
   procRoot?: string;
   platform?: NodeJS.Platform;
   forceUnavailable?: boolean;
+  routingMode?: RoutingMode;
   homeDir?: string;
   cacheTtlMs?: number;
   extraCorePids?: number[];
@@ -28,6 +29,13 @@ export interface ConnectionEndpointInfo {
   localPort?: number;
 }
 
+export interface DetailedClassificationResult {
+  trafficClass: TrafficClass | null;
+  pid?: number;
+  exe?: string | null;
+  reason: string;
+}
+
 export interface TrackedCorePidInfo {
   pid: number;
   exe: string | null;
@@ -35,10 +43,12 @@ export interface TrackedCorePidInfo {
 
 export interface ProcClassifierDiagnosticInfo {
   mode: ClassifierMode;
+  routingMode: RoutingMode;
   procReadable: boolean;
   geminiDirs: string[];
   serverRootDirs: string[];
   trackedCorePids: TrackedCorePidInfo[];
+  trackedAgyDetected: boolean;
 }
 
 interface ResolvedGeminiPaths {
@@ -499,7 +509,7 @@ export class ProcClassifier {
 
   private cachedCorePids = new Set<number>();
   private cacheUpdatedAt = 0;
-  private mode: ClassifierMode;
+  private routingMode: RoutingMode;
   private procReadable: boolean;
 
   constructor(options?: ProcClassifierOptions) {
@@ -508,6 +518,7 @@ export class ProcClassifier {
     this.homeDir = options?.homeDir ?? os.homedir();
     this.cacheTtlMs = options?.cacheTtlMs ?? 2_000;
     this.forceUnavailable = options?.forceUnavailable ?? false;
+    this.routingMode = options?.routingMode ?? "auto";
 
     if (options?.extraCorePids) {
       for (const pid of options.extraCorePids) {
@@ -518,11 +529,21 @@ export class ProcClassifier {
     }
 
     this.procReadable = this.probeProcReadable();
-    this.mode = this.procReadable ? "proc" : "domain-fallback";
+  }
+
+  getRoutingMode(): RoutingMode {
+    return this.routingMode;
+  }
+
+  setRoutingMode(mode: RoutingMode): void {
+    this.routingMode = mode;
   }
 
   getMode(): ClassifierMode {
-    return this.mode;
+    if (this.routingMode === "domain") {
+      return "domain-manual";
+    }
+    return this.procReadable ? "proc" : "domain-fallback";
   }
 
   isProcReadable(): boolean {
@@ -530,6 +551,9 @@ export class ProcClassifier {
   }
 
   getCachedCorePids(): ReadonlySet<number> {
+    if (this.routingMode === "domain") {
+      return this.cachedCorePids;
+    }
     if (Date.now() - this.cacheUpdatedAt > this.cacheTtlMs || this.cacheUpdatedAt === 0) {
       this.refreshCorePids();
     }
@@ -547,19 +571,29 @@ export class ProcClassifier {
       ...geminiPaths.geminiBinDirs,
     ]);
 
+    let trackedAgyDetected = false;
     const trackedCorePids: TrackedCorePidInfo[] = [...corePids]
       .sort((a, b) => a - b)
-      .map((pid) => ({
-        pid,
-        exe: this.procReadable ? readProcExe(this.procRoot, pid) : null,
-      }));
+      .map((pid) => {
+        const exe = this.procReadable ? readProcExe(this.procRoot, pid) : null;
+        if (
+          !trackedAgyDetected &&
+          this.procReadable &&
+          isAgyProcessByExeOrCmdline(this.procRoot, pid, exe, geminiPaths)
+        ) {
+          trackedAgyDetected = true;
+        }
+        return { pid, exe };
+      });
 
     return {
-      mode: this.mode,
+      mode: this.getMode(),
+      routingMode: this.routingMode,
       procReadable: this.procReadable,
       geminiDirs: [...geminiDirSet],
       serverRootDirs: [...this.knownServerRootDirs],
       trackedCorePids,
+      trackedAgyDetected,
     };
   }
 
@@ -678,13 +712,55 @@ export class ProcClassifier {
 
   /**
    * Classifies an incoming TCP connection to the local proxy listener.
-   * Returns `"ide-agy"`, `"terminal"`, or `null` when operating in `"domain-fallback"` mode.
+   * Returns `"ide-agy"`, `"terminal"`, or `null` when operating in `"domain-manual"` or
+   * `"domain-fallback"` mode.
    */
   classifyConnection(info: ConnectionEndpointInfo): TrafficClass | null {
-    if (this.mode !== "proc") {
+    // Fast-path: manual domain mode skips ALL /proc I/O immediately!
+    if (this.routingMode === "domain") {
+      return null;
+    }
+    if (!this.procReadable) {
       return null;
     }
 
+    const matchedPid = this.findMatchingCorePidForConnection(info);
+    if (matchedPid === "fallback") {
+      return null;
+    }
+    return matchedPid !== null ? "ide-agy" : "terminal";
+  }
+
+  /**
+   * Detailed variant returning matched PID, resolved executable path, and reason for debug logging.
+   */
+  classifyConnectionDetailed(info: ConnectionEndpointInfo): DetailedClassificationResult {
+    if (this.routingMode === "domain") {
+      return { trafficClass: null, reason: "domain-manual" };
+    }
+    if (!this.procReadable) {
+      return { trafficClass: null, reason: "domain-fallback" };
+    }
+
+    const matchedPid = this.findMatchingCorePidForConnection(info);
+    if (matchedPid === "fallback") {
+      return { trafficClass: null, reason: "domain-fallback" };
+    }
+    if (matchedPid !== null) {
+      return {
+        trafficClass: "ide-agy",
+        pid: matchedPid,
+        exe: readProcExe(this.procRoot, matchedPid),
+        reason: "proc-core-pid",
+      };
+    }
+    return {
+      trafficClass: "terminal",
+      reason: "proc-non-core",
+    };
+  }
+
+  private findMatchingCorePidForConnection(info: ConnectionEndpointInfo): number | null | "fallback" {
     const { remoteAddress, remotePort, localAddress, localPort } = info;
     if (
       !remoteAddress ||
@@ -692,7 +768,7 @@ export class ProcClassifier {
       remotePort === undefined ||
       localPort === undefined
     ) {
-      return "terminal";
+      return null;
     }
 
     const inode = this.lookupClientSocketInode(
@@ -702,11 +778,10 @@ export class ProcClassifier {
       localPort,
     );
     if (inode === null) {
-      // If lookup switched us to fallback due to unreadable /proc, honor that immediately.
-      if (this.mode !== "proc") {
-        return null;
+      if (!this.procReadable) {
+        return "fallback";
       }
-      return "terminal";
+      return null;
     }
 
     const now = Date.now();
@@ -714,8 +789,9 @@ export class ProcClassifier {
       this.refreshCorePids();
     }
 
-    if (this.inodeBelongsToPids(inode, this.cachedCorePids)) {
-      return "ide-agy";
+    const hit = this.findPidOwningInode(inode, this.cachedCorePids);
+    if (hit !== null) {
+      return hit;
     }
 
     // On cache miss, refresh once if cache is older than 200ms (catches newly spawned agy processes)
@@ -728,12 +804,15 @@ export class ProcClassifier {
           newlyAdded.add(pid);
         }
       }
-      if (newlyAdded.size > 0 && this.inodeBelongsToPids(inode, newlyAdded)) {
-        return "ide-agy";
+      if (newlyAdded.size > 0) {
+        const retryHit = this.findPidOwningInode(inode, newlyAdded);
+        if (retryHit !== null) {
+          return retryHit;
+        }
       }
     }
 
-    return "terminal";
+    return null;
   }
 
   private probeProcReadable(): boolean {
@@ -750,7 +829,6 @@ export class ProcClassifier {
 
   private switchToFallback(): void {
     this.procReadable = false;
-    this.mode = "domain-fallback";
   }
 
   private matchesKnownServerDir(exePath: string): boolean {
@@ -836,7 +914,7 @@ export class ProcClassifier {
     return null;
   }
 
-  private inodeBelongsToPids(inode: string, pids: ReadonlySet<number>): boolean {
+  private findPidOwningInode(inode: string, pids: ReadonlySet<number>): number | null {
     const target = `socket:[${inode}]`;
     for (const pid of pids) {
       const fdDir = path.join(this.procRoot, String(pid), "fd");
@@ -850,13 +928,13 @@ export class ProcClassifier {
         try {
           const link = fs.readlinkSync(path.join(fdDir, fd));
           if (link === target) {
-            return true;
+            return pid;
           }
         } catch {
           // fd closed concurrently
         }
       }
     }
-    return false;
+    return null;
   }
 }

@@ -5,6 +5,7 @@ import type {
   LocalProbeResult,
   LocalProxyConfig,
   LocalWorkerStatus,
+  LogLevel,
   RemoteDiagnosticsResult,
   RemoteRuntimeConfig,
   TunnelState,
@@ -277,6 +278,12 @@ export type DaemonToRemoteExtMessage =
       reason: string;
     }
   | {
+      type: "LOG";
+      level: LogLevel;
+      message: string;
+      timestamp: number;
+    }
+  | {
       type: "ERROR";
       requestId?: string;
       code: string;
@@ -346,7 +353,7 @@ export type LocalWorkerToExtMessage =
     }
   | {
       type: "LOG";
-      level: "debug" | "info" | "warn" | "error";
+      level: LogLevel;
       message: string;
       timestamp: number;
     };

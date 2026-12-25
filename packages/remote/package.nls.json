@@ -1,16 +1,21 @@
 {
   "description": "Remote-side process-aware HTTP proxy daemon and reverse tunnel endpoint for Antigravity Tether.",
-  "cmd.openPanel": "Open Status & Control Panel",
-  "cmd.toggleProxyAgentTerminal": "Toggle Proxy for Agent/Integrated Terminals",
+  "cmd.openPanel": "Open Control Panel",
+  "cmd.toggleProxyAgentTerminal": "Toggle Proxy Agent Commands",
+  "cmd.toggleRoutingMode": "Switch Routing Mode (Auto / Domain)",
   "cmd.runDiagnostics": "Run Full Diagnostics",
   "cmd.reconnect": "Reconnect Tunnel",
+  "cmd.showRemoteLogs": "View Remote Logs",
+  "cmd.openSettings": "Open IDE Settings",
   "cmd.disableAndCleanup": "Disable & Clean Up",
   "config.remoteProxyPort": "Loopback port on the remote host where the Tether HTTP proxy listens (default: 17890).",
   "config.tunnelPort": "Fixed loopback port on the remote host for the reverse binary tunnel (default: 17891).",
-  "config.proxyAgentTerminal": "Route integrated/agent terminal traffic through the reverse proxy tunnel instead of direct server internet (hot-switchable without restart).",
+  "config.routingMode": "Traffic classification mode: \"auto\" prefers Linux /proc PID-tree recognition (auto-falling back to domain rules if unavailable); \"domain\" skips /proc and routes purely by domain whitelist.",
+  "config.proxyAgentTerminal": "Proxy Agent Commands: route commands executed by the agent through the reverse proxy tunnel instead of direct server internet (in domain mode, switches to Global Proxy; hot-switchable without restart).",
+  "config.logLevel": "Log verbosity for the remote Tether daemon (debug includes per-request routing decisions; default: info).",
   "config.remoteIdleTimeoutMinutes": "Minutes of continuous inactivity (zero connected IDE windows and zero active tunnels) before the background remote daemon automatically exits.",
   "config.bootQueueTimeoutMs": "Maximum milliseconds to hold incoming IDE/Agy proxy connections in the Boot Hold Queue while waiting for the reverse tunnel to connect.",
   "config.autoConfigureHttpProxy": "Automatically configure Machine-level http.proxy and http.noProxy settings in Antigravity IDE.",
   "config.directDomains": "Domain or CIDR patterns that always bypass the reverse tunnel and connect directly from the remote host.",
-  "config.proxyDomains": "Domain patterns routed through the reverse tunnel when Linux /proc process classification falls back to domain-based routing."
+  "config.proxyDomains": "Domain patterns routed through the reverse tunnel in domain mode or when Linux /proc process classification falls back to domain-based routing."
 }

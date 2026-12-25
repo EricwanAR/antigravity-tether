@@ -4,6 +4,16 @@
 
 export type LocalProxyType = "http" | "socks5";
 
+export type RoutingMode = "auto" | "domain";
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface DaemonLogEntry {
+  timestamp: number;
+  level: LogLevel;
+  message: string;
+}
+
 export interface LocalProxyConfig {
   host: string;
   port: number;
@@ -14,6 +24,8 @@ export interface RemoteRuntimeConfig {
   remoteProxyPort: number;
   tunnelPort: number;
   proxyAgentTerminal: boolean;
+  routingMode?: RoutingMode;
+  logLevel?: LogLevel;
   remoteIdleTimeoutMinutes: number;
   bootQueueTimeoutMs: number;
   autoConfigureHttpProxy: boolean;
@@ -35,7 +47,7 @@ export interface TrafficStats {
   terminalProxy: TrafficBucketStats;
 }
 
-export type ClassifierMode = "proc" | "domain-fallback";
+export type ClassifierMode = "proc" | "domain-manual" | "domain-fallback";
 
 export type DaemonRole = "leader" | "standby";
 
@@ -54,6 +66,13 @@ export interface DaemonStatusSnapshot {
   leaderWindowId: string | null;
   connectedWindows: number;
   classifierMode: ClassifierMode;
+  routingMode: RoutingMode;
+  logLevel: LogLevel;
+  logFilePath: string;
+  logFileSizeBytes?: number;
+  trackedCorePidsCount?: number;
+  trackedAgyDetected?: boolean;
+  recentLogs?: DaemonLogEntry[];
   proxyAgentTerminal: boolean;
   queuedBootRequests: number;
   traffic: TrafficStats;
@@ -95,6 +114,8 @@ export interface RemoteStateNotification {
   tunnelRttMs: number | null;
   proxyAgentTerminal: boolean;
   classifierMode?: ClassifierMode;
+  routingMode?: RoutingMode;
+  logLevel?: LogLevel;
   remoteProxyPort?: number;
   tunnelPort?: number;
   disabled: boolean;

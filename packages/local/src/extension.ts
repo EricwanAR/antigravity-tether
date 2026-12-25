@@ -5,13 +5,20 @@ import path from "node:path";
 import * as vscode from "vscode";
 import {
   CMD_CONFIGURE_LOCAL_PROXY,
+  CMD_DISABLE_AND_CLEANUP,
   CMD_LOCAL_CONNECT_TUNNEL,
   CMD_LOCAL_DISCONNECT_TUNNEL,
   CMD_LOCAL_GET_STATUS,
   CMD_LOCAL_NOTIFY_REMOTE_STATE,
   CMD_LOCAL_PROBE_PROXY,
+  CMD_LOCAL_UPDATE_PROXY,
   CMD_OPEN_PANEL,
-  CMD_REMOTE_SHOW_MENU,
+  CMD_RECONNECT,
+  CMD_RUN_DIAGNOSTICS,
+  CMD_SHOW_LOCAL_LOGS,
+  CMD_SHOW_REMOTE_LOGS,
+  CMD_TOGGLE_PROXY_AGENT_TERMINAL,
+  CMD_TOGGLE_ROUTING_MODE,
   CONFIG_SECTION,
   DEFAULT_LOCAL_PROXY_HOST,
   DEFAULT_LOCAL_PROXY_PORT,
@@ -43,8 +50,22 @@ import type {
 
 const CMD_LOCAL_STATUS = "antigravityTether.localStatus" as const;
 const CMD_LOCAL_STATUS_BAR_CLICK = "antigravityTether.internal.local.statusBarClick" as const;
+const CMD_LOCAL_OPEN_SETTINGS = "antigravityTether.internal.local.openSettings" as const;
 const WORKER_REQUEST_TIMEOUT_MS = 10_000;
 const REMOTE_EXT_GRACE_DELAY_MS = 4_000;
+
+const HOVER_TRUSTED_COMMANDS: readonly string[] = [
+  CMD_OPEN_PANEL,
+  CMD_TOGGLE_PROXY_AGENT_TERMINAL,
+  CMD_TOGGLE_ROUTING_MODE,
+  CMD_RUN_DIAGNOSTICS,
+  CMD_RECONNECT,
+  CMD_SHOW_REMOTE_LOGS,
+  CMD_SHOW_LOCAL_LOGS,
+  CMD_LOCAL_OPEN_SETTINGS,
+  CMD_DISABLE_AND_CLEANUP,
+  CMD_LOCAL_STATUS,
+];
 
 interface PendingWorkerRequest<T> {
   resolve: (value: T) => void;
@@ -55,7 +76,7 @@ interface PendingWorkerRequest<T> {
 interface StatusBarRenderState {
   visible: boolean;
   text: string;
-  tooltip: string;
+  tooltipMarkdown: string;
   isWarning: boolean;
 }
 
@@ -69,7 +90,7 @@ interface PanelModule {
 class LocalWorkerClient {
   private child: ChildProcess | null = null;
   private readonly workerScriptPath: string;
-  private readonly output: vscode.OutputChannel;
+  private readonly output: vscode.LogOutputChannel;
   private readonly onStateChange: (
     state: TunnelState,
     status: LocalWorkerStatus,
@@ -91,7 +112,7 @@ class LocalWorkerClient {
 
   constructor(
     workerScriptPath: string,
-    output: vscode.OutputChannel,
+    output: vscode.LogOutputChannel,
     onStateChange: (state: TunnelState, status: LocalWorkerStatus, reason?: string) => void,
   ) {
     this.workerScriptPath = workerScriptPath;
@@ -121,7 +142,7 @@ class LocalWorkerClient {
     });
 
     child.on("error", (err: Error) => {
-      this.output.appendLine(`[worker:error] ${err.message}`);
+      this.output.error(`[worker] ${err.message}`);
     });
 
     child.on("exit", (code, signal) => {
@@ -131,7 +152,7 @@ class LocalWorkerClient {
       const reason = `Local tunnel worker exited (code=${String(code)}, signal=${String(signal)})`;
       this.rejectAllPending(new Error(reason));
       if (!this.disposed) {
-        this.output.appendLine(`[worker:warn] ${reason}`);
+        this.output.warn(`[worker] ${reason}`);
       }
     });
   }
@@ -269,7 +290,7 @@ class LocalWorkerClient {
   private handleWorkerMessage(msg: LocalWorkerToExtMessage): void {
     switch (msg.type) {
       case "READY": {
-        this.output.appendLine(
+        this.output.info(
           `[worker] ready (pid=${msg.pid}, protocol=v${msg.protocolVersion})`,
         );
         break;
@@ -303,7 +324,16 @@ class LocalWorkerClient {
         break;
       }
       case "LOG": {
-        this.output.appendLine(`[worker:${msg.level}] ${msg.message}`);
+        const line = `[worker] ${msg.message}`;
+        if (msg.level === "error") {
+          this.output.error(line);
+        } else if (msg.level === "warn") {
+          this.output.warn(line);
+        } else if (msg.level === "debug") {
+          this.output.debug(line);
+        } else {
+          this.output.info(line);
+        }
         break;
       }
     }
@@ -389,11 +419,37 @@ function validateConnectPayload(raw: unknown): ConnectTunnelPayload {
   };
 }
 
+function validateLocalProxyConfig(raw: unknown): LocalProxyConfig {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error("Invalid localProxy payload: expected object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawHost = obj["host"];
+  const rawPort = obj["port"];
+  const rawType = obj["type"];
+
+  if (typeof rawHost !== "string" || rawHost.trim().length === 0) {
+    throw new Error("Invalid localProxy payload: host must be a non-empty string");
+  }
+  if (typeof rawPort !== "number" || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+    throw new Error("Invalid localProxy payload: port must be an integer between 1 and 65535");
+  }
+  if (rawType !== "http" && rawType !== "socks5") {
+    throw new Error("Invalid localProxy payload: type must be \"http\" or \"socks5\"");
+  }
+
+  return {
+    host: rawHost.trim(),
+    port: rawPort,
+    type: rawType,
+  };
+}
+
 let activeWorkerClient: LocalWorkerClient | null = null;
 let remoteCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function activate(context: vscode.ExtensionContext): void {
-  const output = vscode.window.createOutputChannel("Antigravity Tether (Local)");
+  const output = vscode.window.createOutputChannel("Antigravity Tether (Local)", { log: true });
   context.subscriptions.push(output);
 
   const locale = vscode.env.language;
@@ -417,6 +473,92 @@ export function activate(context: vscode.ExtensionContext): void {
   statusBar.command = CMD_LOCAL_STATUS_BAR_CLICK;
   context.subscriptions.push(statusBar);
 
+  const buildHoverMarkdown = (
+    lang: string,
+    effectiveTunnelState: TunnelState,
+    effectiveRtt: number | null,
+    isDomainMode: boolean,
+    isAll: boolean,
+    remoteActive: boolean,
+  ): string => {
+    const isZh = resolveLocale(lang) === "zh";
+    const proxy = readLocalProxyConfig();
+    const proxyEndpoint = `${proxy.type}://${proxy.host}:${proxy.port}`;
+
+    let stateSummary: string;
+    if (remoteState?.disabled) {
+      stateSummary = isZh ? "已停用" : "Disabled";
+    } else if (localProxyReachable === false) {
+      stateSummary = isZh ? "本地代理不可用" : "Local proxy down";
+    } else if (remoteMissing) {
+      stateSummary = isZh ? "远端未安装" : "Remote missing";
+    } else if (remoteState?.role === "standby" && remoteState.tunnelState === "connected") {
+      stateSummary = isZh ? "待机" : "Standby";
+    } else if (effectiveTunnelState === "connected") {
+      const base = isZh ? "已连接" : "Connected";
+      stateSummary = effectiveRtt !== null ? `${base} (${effectiveRtt}ms)` : base;
+    } else if (effectiveTunnelState === "reconnecting") {
+      stateSummary = isZh ? "重连中..." : "Reconnecting...";
+    } else if (effectiveTunnelState === "connecting") {
+      stateSummary = isZh ? "连接中..." : "Connecting...";
+    } else {
+      stateSummary = isZh ? "未连接" : "Disconnected";
+    }
+
+    let modeLabel: string;
+    if (remoteState?.classifierMode === "domain-fallback") {
+      modeLabel = isZh ? "域名降级" : "Domain fallback";
+    } else if (isDomainMode) {
+      modeLabel = t(lang, "panel.routingMode.domain");
+    } else {
+      modeLabel = "/proc";
+    }
+
+    const lines: string[] = [
+      `**Antigravity Tether** — ${stateSummary}  `,
+      `${proxyEndpoint} · ${modeLabel}`,
+      "",
+      "---",
+      "",
+    ];
+
+    if (remoteActive && !remoteMissing) {
+      const toggleLabel = isDomainMode
+        ? t(lang, isAll ? "hover.disableGlobalProxy" : "hover.enableGlobalProxy")
+        : t(lang, isAll ? "hover.disableAgentCmd" : "hover.enableAgentCmd");
+      const routingLabel =
+        remoteState?.routingMode === "domain"
+          ? t(lang, "hover.switchToAuto")
+          : t(lang, "hover.switchToDomain");
+
+      lines.push(
+        `[${t(lang, "hover.openPanel")}](command:${CMD_OPEN_PANEL})  `,
+        `[${toggleLabel}](command:${CMD_TOGGLE_PROXY_AGENT_TERMINAL})  `,
+        `[${routingLabel}](command:${CMD_TOGGLE_ROUTING_MODE})  `,
+        `[${t(lang, "hover.runDiagnostics")}](command:${CMD_RUN_DIAGNOSTICS})  `,
+        `[${t(lang, "hover.reconnect")}](command:${CMD_RECONNECT})`,
+        "",
+        "---",
+        "",
+        `[${t(lang, "hover.showRemoteLogs")}](command:${CMD_SHOW_REMOTE_LOGS})  `,
+        `[${t(lang, "hover.openSettings")}](command:${CMD_LOCAL_OPEN_SETTINGS})`,
+        "",
+        "---",
+        "",
+        `[${t(lang, "hover.disableAndCleanup")}](command:${CMD_DISABLE_AND_CLEANUP})`,
+      );
+    } else {
+      const localPanelLabel = isZh ? "打开本地状态面板" : "Open Local Status Panel";
+      lines.push(
+        `[${localPanelLabel}](command:${CMD_LOCAL_STATUS})  `,
+        `[${t(lang, "hover.showLocalLogs")}](command:${CMD_SHOW_LOCAL_LOGS})  `,
+        `[${t(lang, "hover.openSettings")}](command:${CMD_LOCAL_OPEN_SETTINGS})`,
+      );
+    }
+
+    return lines.join("\n");
+  };
+
   const updateStatusBar = (): void => {
     const visible = Boolean(vscode.env.remoteName) || remoteContacted;
     const lang = vscode.env.language;
@@ -425,95 +567,67 @@ export function activate(context: vscode.ExtensionContext): void {
       remoteState?.tunnelState ?? workerStatus?.state ?? "disconnected";
     const effectiveRtt: number | null =
       remoteState?.tunnelRttMs ?? workerStatus?.rttMs ?? null;
+    const isAll = Boolean(remoteState?.proxyAgentTerminal);
+    const isDomainMode =
+      remoteState?.classifierMode === "domain-manual" ||
+      remoteState?.classifierMode === "domain-fallback" ||
+      remoteState?.routingMode === "domain";
+    const remoteActive =
+      remoteContacted || vscode.extensions.getExtension(REMOTE_EXTENSION_ID) !== undefined;
 
     let text: string;
-    let tooltip: string;
     let isWarning = false;
 
     if (remoteState?.disabled) {
       text = `$(circle-slash) ${t(lang, "statusBar.disabled")}`;
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: t(lang, "statusBar.disabled"),
-        terminalProxy: t(lang, "statusBar.terminalProxyOff"),
-      });
     } else if (localProxyReachable === false) {
-      const proxy = readLocalProxyConfig();
       text = `$(warning) ${t(lang, "statusBar.localProxyDown")}`;
-      tooltip = t(lang, "notify.localProxyUnreachable", {
-        endpoint: `${proxy.type}://${proxy.host}:${proxy.port}`,
-        error: lastProbe?.error ?? workerStatus?.lastError ?? "unreachable",
-      });
       isWarning = true;
     } else if (remoteMissing) {
       text = `$(warning) ${t(lang, "statusBar.remoteMissing")}`;
-      tooltip = t(lang, "notify.missingRemoteExt");
       isWarning = true;
     } else if (remoteState?.role === "standby" && remoteState.tunnelState === "connected") {
       text = `$(eye) ${t(lang, "statusBar.standby")}`;
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: effectiveTunnelState,
-        terminalProxy: t(
-          lang,
-          remoteState.proxyAgentTerminal
-            ? "statusBar.terminalProxyOn"
-            : "statusBar.terminalProxyOff",
-        ),
-      });
     } else if (effectiveTunnelState === "connected") {
-      const isAll = Boolean(remoteState?.proxyAgentTerminal);
-      if (effectiveRtt !== null) {
-        text = `$(plug) ${t(lang, isAll ? "statusBar.modeAllRtt" : "statusBar.modeAgyRtt", { rtt: effectiveRtt })}`;
+      if (isAll) {
+        text =
+          effectiveRtt !== null
+            ? `$(plug) ${t(lang, "statusBar.modeAllRtt", { rtt: effectiveRtt })}`
+            : `$(plug) ${t(lang, "statusBar.modeAll")}`;
+      } else if (isDomainMode) {
+        text =
+          effectiveRtt !== null
+            ? `$(plug) ${t(lang, "statusBar.modeDomainRtt", { rtt: effectiveRtt })}`
+            : `$(plug) ${t(lang, "statusBar.modeDomain")}`;
       } else {
-        text = `$(plug) ${t(lang, isAll ? "statusBar.modeAll" : "statusBar.modeAgy")}`;
+        text =
+          effectiveRtt !== null
+            ? `$(plug) ${t(lang, "statusBar.modeAgyRtt", { rtt: effectiveRtt })}`
+            : `$(plug) ${t(lang, "statusBar.modeAgy")}`;
       }
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: effectiveTunnelState,
-        terminalProxy: t(
-          lang,
-          isAll ? "statusBar.terminalProxyOn" : "statusBar.terminalProxyOff",
-        ),
-      });
     } else if (effectiveTunnelState === "reconnecting") {
       text = `$(sync~spin) ${t(lang, "statusBar.reconnecting")}`;
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: effectiveTunnelState,
-        terminalProxy: t(
-          lang,
-          remoteState?.proxyAgentTerminal
-            ? "statusBar.terminalProxyOn"
-            : "statusBar.terminalProxyOff",
-        ),
-      });
     } else if (effectiveTunnelState === "connecting") {
       text = `$(sync~spin) ${t(lang, "statusBar.connecting")}`;
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: effectiveTunnelState,
-        terminalProxy: t(
-          lang,
-          remoteState?.proxyAgentTerminal
-            ? "statusBar.terminalProxyOn"
-            : "statusBar.terminalProxyOff",
-        ),
-      });
     } else {
       text = `$(debug-disconnect) ${t(lang, "statusBar.disconnected")}`;
-      tooltip = t(lang, "statusBar.tooltip", {
-        state: effectiveTunnelState,
-        terminalProxy: t(
-          lang,
-          remoteState?.proxyAgentTerminal
-            ? "statusBar.terminalProxyOn"
-            : "statusBar.terminalProxyOff",
-        ),
-      });
     }
+
+    const tooltipMarkdown = buildHoverMarkdown(
+      lang,
+      effectiveTunnelState,
+      effectiveRtt,
+      isDomainMode,
+      isAll,
+      remoteActive,
+    );
 
     const prev = lastStatusBarRender;
     if (
       prev !== null &&
       prev.visible === visible &&
       prev.text === text &&
-      prev.tooltip === tooltip &&
+      prev.tooltipMarkdown === tooltipMarkdown &&
       prev.isWarning === isWarning
     ) {
       return;
@@ -522,8 +636,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (prev === null || prev.text !== text) {
       statusBar.text = text;
     }
-    if (prev === null || prev.tooltip !== tooltip) {
-      statusBar.tooltip = tooltip;
+    if (prev === null || prev.tooltipMarkdown !== tooltipMarkdown) {
+      const md = new vscode.MarkdownString(tooltipMarkdown, false);
+      md.isTrusted = { enabledCommands: [...HOVER_TRUSTED_COMMANDS] };
+      statusBar.tooltip = md;
     }
     if (prev === null || prev.isWarning !== isWarning) {
       statusBar.backgroundColor = isWarning
@@ -538,7 +654,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
 
-    lastStatusBarRender = { visible, text, tooltip, isWarning };
+    lastStatusBarRender = { visible, text, tooltipMarkdown, isWarning };
   };
 
   const buildPanelSnapshot = async (): Promise<LocalStatusPanelSnapshot> => {
@@ -598,8 +714,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // Initial non-blocking local proxy probe
   void runProbe().catch((err: unknown) => {
-    output.appendLine(
-      `[probe:warn] Initial local proxy probe failed: ${err instanceof Error ? err.message : String(err)}`,
+    output.warn(
+      `[probe] Initial local proxy probe failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   });
 
@@ -726,6 +842,26 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand(CMD_LOCAL_UPDATE_PROXY, async (rawProxy: unknown) => {
+      remoteContacted = true;
+      remoteMissing = false;
+      const nextConfig = validateLocalProxyConfig(rawProxy);
+      const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+      await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
+      await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
+      await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+      await workerClient.updateLocalProxy(nextConfig);
+      const probe = await runProbe(nextConfig);
+      return {
+        ok: true,
+        localProxy: nextConfig,
+        probe,
+        status: workerClient.getCachedStatus(),
+      };
+    }),
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand(
       CMD_LOCAL_NOTIFY_REMOTE_STATE,
       (rawState?: Partial<RemoteStateNotification>) => {
@@ -745,7 +881,9 @@ export function activate(context: vscode.ExtensionContext): void {
               typeof rawState.proxyAgentTerminal === "boolean"
                 ? rawState.proxyAgentTerminal
                 : (prev?.proxyAgentTerminal ?? false),
+            routingMode: rawState.routingMode ?? prev?.routingMode,
             classifierMode: rawState.classifierMode ?? prev?.classifierMode,
+            logLevel: rawState.logLevel ?? prev?.logLevel,
             remoteProxyPort: rawState.remoteProxyPort ?? prev?.remoteProxyPort,
             tunnelPort: rawState.tunnelPort ?? prev?.tunnelPort,
             disabled:
@@ -774,8 +912,8 @@ export function activate(context: vscode.ExtensionContext): void {
           .updateLocalProxy(updated)
           .then(() => runProbe(updated))
           .catch((err: unknown) => {
-            output.appendLine(
-              `[config:warn] Failed to apply local proxy config update: ${err instanceof Error ? err.message : String(err)}`,
+            output.warn(
+              `[config] Failed to apply local proxy config update: ${err instanceof Error ? err.message : String(err)}`,
             );
           });
       }
@@ -873,75 +1011,31 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // Unified status bar click handler: delegates to remote QuickPick menu when available,
-  // with a clean local fallback menu when remote extension is not installed/responding.
+  context.subscriptions.push(
+    vscode.commands.registerCommand(CMD_SHOW_LOCAL_LOGS, () => {
+      output.show(true);
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(CMD_LOCAL_OPEN_SETTINGS, async () => {
+      await vscode.commands.executeCommand("workbench.action.openSettings", CONFIG_SECTION);
+    }),
+  );
+
+  // Left-click status bar: directly opens/focuses the Control Panel (NO top QuickPick popup!).
+  // Falls back to local status panel if the remote extension is not installed/responding.
   context.subscriptions.push(
     vscode.commands.registerCommand(CMD_LOCAL_STATUS_BAR_CLICK, async () => {
       if (remoteContacted || vscode.extensions.getExtension(REMOTE_EXTENSION_ID) !== undefined) {
         try {
-          await vscode.commands.executeCommand(CMD_REMOTE_SHOW_MENU);
+          await vscode.commands.executeCommand(CMD_OPEN_PANEL);
           return;
         } catch {
-          // Fall through to local fallback menu
+          // Fall back to local status panel when remote command is unavailable
         }
       }
-
-      const lang = vscode.env.language;
-      const isZh = resolveLocale(lang) === "zh";
-      const picked = await vscode.window.showQuickPick(
-        [
-          {
-            id: "localStatus",
-            label: isZh ? "$(dashboard) 查看本地隧道状态" : "$(dashboard) Open Local Status Panel",
-            description: isZh
-              ? "查看本地代理连通性、隧道状态与环境信息"
-              : "Inspect local proxy reachability, tunnel status, and environment",
-          },
-          {
-            id: "configureLocalProxy",
-            label: `$(settings-gear) ${t(lang, "quickPick.configureLocalProxy")}`,
-            description: t(lang, "quickPick.configureLocalProxyDesc"),
-          },
-          {
-            id: "probeLocalProxy",
-            label: isZh ? "$(pulse) 探测本地代理" : "$(pulse) Probe Local Proxy",
-            description: isZh
-              ? "立即检测本地上游代理 TCP 与握手连通性"
-              : "Check local upstream proxy TCP and handshake reachability now",
-          },
-        ],
-        {
-          title: t(lang, "quickPick.title"),
-          placeHolder: t(lang, "quickPick.placeholder"),
-        },
-      );
-
-      if (!picked) {
-        return;
-      }
-
-      if (picked.id === "localStatus") {
-        await vscode.commands.executeCommand(CMD_LOCAL_STATUS);
-      } else if (picked.id === "configureLocalProxy") {
-        await configureLocalProxyInteractive();
-      } else if (picked.id === "probeLocalProxy") {
-        const result = await runProbe();
-        const endpoint = `${result.localProxy.type}://${result.localProxy.host}:${result.localProxy.port}`;
-        if (result.ok) {
-          void vscode.window.showInformationMessage(
-            isZh
-              ? `本地代理 ${endpoint} 可达（延迟：${result.latencyMs ?? 0}ms）。`
-              : `Local proxy ${endpoint} is reachable (latency: ${result.latencyMs ?? 0}ms).`,
-          );
-        } else {
-          void vscode.window.showWarningMessage(
-            t(lang, "notify.localProxyUnreachable", {
-              endpoint,
-              error: result.error ?? "unreachable",
-            }),
-          );
-        }
-      }
+      await vscode.commands.executeCommand(CMD_LOCAL_STATUS);
     }),
   );
 

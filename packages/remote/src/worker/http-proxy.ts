@@ -5,11 +5,12 @@ import {
   matchesAnyPattern,
   MuxOpenError,
   shouldBypassProxy,
+  type ClassifierMode,
   type MuxSession,
   type RemoteRuntimeConfig,
   type TrafficStats,
 } from "@antigravity-tether/shared";
-import type { TrafficClass } from "./proc-classifier.ts";
+import type { DetailedClassificationResult, TrafficClass } from "./proc-classifier.ts";
 
 export const DEFAULT_MAX_HTTP_HEADER_BYTES = 64 * 1024; // 64 KiB
 export const DEFAULT_HEADER_TIMEOUT_MS = 30_000;
@@ -36,6 +37,19 @@ export interface RouteDecision {
   route: "direct" | "tunnel";
   bucket: TrafficBucketKey;
   isCoreIde: boolean;
+  reason?: string;
+}
+
+export interface RouteDecisionDetail {
+  method: string;
+  host: string;
+  port: number;
+  route: "direct" | "tunnel";
+  bucket: TrafficBucketKey;
+  classifierMode: ClassifierMode;
+  pid?: number;
+  exe?: string | null;
+  reason: string;
 }
 
 export class TunnelUnavailableError extends Error {
@@ -50,7 +64,10 @@ export class TunnelUnavailableError extends Error {
 
 export interface HttpProxyHandlerContext {
   config: RemoteRuntimeConfig;
+  classifierMode?: ClassifierMode;
   classify: (socket: net.Socket) => TrafficClass | null;
+  classifyDetailed?: (socket: net.Socket) => DetailedClassificationResult;
+  onRouteDecision?: (detail: RouteDecisionDetail) => void;
   acquireTunnel: (isCoreIde: boolean, clientSocket: net.Socket) => Promise<MuxSession>;
   onConnectionStart: (bucket: TrafficBucketKey) => void;
   onConnectionEnd: (bucket: TrafficBucketKey) => void;
@@ -303,11 +320,20 @@ export function resolveProxyRoute(
   config: RemoteRuntimeConfig,
 ): RouteDecision {
   const noProxyList = config.noProxy ?? DEFAULT_NO_PROXY;
-  if (shouldBypassProxy(host, noProxyList) || matchesAnyPattern(host, config.directDomains)) {
+  if (shouldBypassProxy(host, noProxyList)) {
     return {
       route: "direct",
       bucket: "terminalDirect",
       isCoreIde: trafficClass === "ide-agy",
+      reason: "no-proxy",
+    };
+  }
+  if (matchesAnyPattern(host, config.directDomains)) {
+    return {
+      route: "direct",
+      bucket: "terminalDirect",
+      isCoreIde: trafficClass === "ide-agy",
+      reason: "direct-domain",
     };
   }
 
@@ -316,6 +342,7 @@ export function resolveProxyRoute(
       route: "tunnel",
       bucket: "ideAgyProxy",
       isCoreIde: true,
+      reason: "proc-core-pid",
     };
   }
 
@@ -325,21 +352,24 @@ export function resolveProxyRoute(
         route: "tunnel",
         bucket: "terminalProxy",
         isCoreIde: false,
+        reason: "agent-cmd-proxy",
       };
     }
     return {
       route: "direct",
       bucket: "terminalDirect",
       isCoreIde: false,
+      reason: "non-core-direct",
     };
   }
 
-  // trafficClass === null -> domain-fallback mode
+  // trafficClass === null -> domain-manual or domain-fallback mode
   if (matchesAnyPattern(host, config.proxyDomains)) {
     return {
       route: "tunnel",
       bucket: "ideAgyProxy",
       isCoreIde: true,
+      reason: "proxy-domain-matched",
     };
   }
 
@@ -348,6 +378,7 @@ export function resolveProxyRoute(
       route: "tunnel",
       bucket: "terminalProxy",
       isCoreIde: false,
+      reason: "global-proxy",
     };
   }
 
@@ -355,6 +386,7 @@ export function resolveProxyRoute(
     route: "direct",
     bucket: "terminalDirect",
     isCoreIde: false,
+    reason: "unmatched",
   };
 }
 
@@ -593,8 +625,13 @@ export async function handleHttpProxySocket(
   const headerTimeoutMs = ctx.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS;
   const directTimeoutMs = ctx.directConnectTimeoutMs ?? DEFAULT_DIRECT_CONNECT_TIMEOUT_MS;
 
-  // Classify connection immediately while client TCP socket is definitely still alive in /proc/net/tcp
-  const trafficClass = ctx.classify(clientSocket);
+  // Classify connection immediately while client TCP socket is definitely still alive in /proc/net/tcp.
+  // Only invoke detailed classification (which reads exe symlink) when debug logging callback is enabled.
+  const detailed =
+    ctx.onRouteDecision && ctx.classifyDetailed
+      ? ctx.classifyDetailed(clientSocket)
+      : null;
+  const trafficClass = detailed ? detailed.trafficClass : ctx.classify(clientSocket);
 
   let headerResult: { headerBlock: Buffer; trailingBytes: Buffer } | null;
   try {
@@ -619,6 +656,20 @@ export async function handleHttpProxySocket(
   }
 
   const decision = resolveProxyRoute(parsed.host, trafficClass, ctx.config);
+
+  if (ctx.onRouteDecision) {
+    ctx.onRouteDecision({
+      method: parsed.method,
+      host: parsed.host,
+      port: parsed.port,
+      route: decision.route,
+      bucket: decision.bucket,
+      classifierMode: ctx.classifierMode ?? (trafficClass === null ? "domain-fallback" : "proc"),
+      pid: detailed?.pid,
+      exe: detailed?.exe,
+      reason: decision.reason ?? detailed?.reason ?? "unknown",
+    });
+  }
 
   if (decision.route === "direct") {
     let upstream: net.Socket;

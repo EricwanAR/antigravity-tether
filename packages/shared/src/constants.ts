@@ -12,6 +12,7 @@ export const CMD_LOCAL_DISCONNECT_TUNNEL = "antigravityTether.internal.local.dis
 export const CMD_LOCAL_GET_STATUS = "antigravityTether.internal.local.getStatus" as const;
 export const CMD_LOCAL_PROBE_PROXY = "antigravityTether.internal.local.probeProxy" as const;
 export const CMD_LOCAL_NOTIFY_REMOTE_STATE = "antigravityTether.internal.local.notifyRemoteState" as const;
+export const CMD_LOCAL_UPDATE_PROXY = "antigravityTether.internal.local.updateLocalProxy" as const;
 export const CMD_REMOTE_SHOW_MENU = "antigravityTether.internal.remote.showMenu" as const;
 
 // Status bar item metadata
@@ -21,10 +22,14 @@ export const STATUS_BAR_ITEM_NAME = "Antigravity Tether" as const;
 // User-facing VS Code command IDs
 export const CMD_OPEN_PANEL = "antigravityTether.openPanel" as const;
 export const CMD_TOGGLE_PROXY_AGENT_TERMINAL = "antigravityTether.toggleProxyAgentTerminal" as const;
+export const CMD_TOGGLE_ROUTING_MODE = "antigravityTether.toggleRoutingMode" as const;
 export const CMD_RUN_DIAGNOSTICS = "antigravityTether.runDiagnostics" as const;
 export const CMD_RECONNECT = "antigravityTether.reconnect" as const;
 export const CMD_DISABLE_AND_CLEANUP = "antigravityTether.disableAndCleanup" as const;
 export const CMD_CONFIGURE_LOCAL_PROXY = "antigravityTether.configureLocalProxy" as const;
+export const CMD_SHOW_REMOTE_LOGS = "antigravityTether.showRemoteLogs" as const;
+export const CMD_SHOW_LOCAL_LOGS = "antigravityTether.showLocalLogs" as const;
+export const CMD_OPEN_SETTINGS = "antigravityTether.openSettings" as const;
 export const CMD_RELOAD_WINDOW = "workbench.action.reloadWindow" as const;
 
 // Configuration namespace and defaults
@@ -38,6 +43,8 @@ export const DEFAULT_REMOTE_PROXY_PORT = 17890 as const;
 /** Fixed default remote tunnel port (never use random listen(0)). */
 export const DEFAULT_TUNNEL_PORT = 17891 as const;
 export const DEFAULT_PROXY_AGENT_TERMINAL = false as const;
+export const DEFAULT_ROUTING_MODE = "auto" as const;
+export const DEFAULT_LOG_LEVEL = "info" as const;
 export const DEFAULT_REMOTE_IDLE_TIMEOUT_MINUTES = 15 as const;
 export const DEFAULT_BOOT_QUEUE_TIMEOUT_MS = 12_000 as const;
 export const DEFAULT_AUTO_CONFIGURE_HTTP_PROXY = true as const;
@@ -51,8 +58,9 @@ export const DEFAULT_PROXY_DOMAINS: readonly string[] = Object.freeze([
   "*.gstatic.com",
   "antigravity.google",
   "*.antigravity.google",
-  "open-vsx.org",
-  "*.open-vsx.org",
+  "*.gvt1.com",
+  "*.gvt2.com",
+  "*.pki.goog",
   "googleapis.com",
   "google.com",
 ]);
@@ -75,6 +83,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   remoteProxyPort: DEFAULT_REMOTE_PROXY_PORT,
   tunnelPort: DEFAULT_TUNNEL_PORT,
   proxyAgentTerminal: DEFAULT_PROXY_AGENT_TERMINAL,
+  routingMode: DEFAULT_ROUTING_MODE,
+  logLevel: DEFAULT_LOG_LEVEL,
   remoteIdleTimeoutMinutes: DEFAULT_REMOTE_IDLE_TIMEOUT_MINUTES,
   bootQueueTimeoutMs: DEFAULT_BOOT_QUEUE_TIMEOUT_MS,
   autoConfigureHttpProxy: DEFAULT_AUTO_CONFIGURE_HTTP_PROXY,
@@ -97,4 +107,11 @@ export const DEFAULT_AUTH_TIMEOUT_MS = 5_000 as const;
  */
 export function getDaemonSocketPath(uid: number, proxyPort: number): string {
   return `/tmp/antigravity-tether-${uid}-${proxyPort}.sock`;
+}
+
+/**
+ * Computes the log file path for the remote tether daemon.
+ */
+export function getDaemonLogPath(uid: number, proxyPort: number): string {
+  return `/tmp/antigravity-tether-${uid}-${proxyPort}.log`;
 }

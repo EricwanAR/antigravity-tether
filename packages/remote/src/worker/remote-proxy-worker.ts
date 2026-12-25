@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import {
   compareSemver,
   createEmptyTrafficStats,
@@ -161,6 +162,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private actualTunnelPort: number;
 
   private readonly windows = new Map<string, WindowClient>();
+  private readonly statsSubscribers = new Set<string>();
   private readonly knownExtensionPaths = new Set<string>();
   private daemonExtensionVersion: string | null = null;
 
@@ -180,6 +182,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private uninstallTimer: ReturnType<typeof setInterval> | null = null;
   private statusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private trafficBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly traffic: TrafficStats = createEmptyTrafficStats();
   private started = false;
@@ -365,14 +368,29 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   runDiagnostics(): RemoteDiagnosticsResult {
     const proxyListening = Boolean(this.proxyServer?.listening);
     const tunnelListening = Boolean(this.tunnelServer?.listening);
-    const procReadable = this.classifier.isProcReadable();
-    const classifierMode = this.classifier.getMode();
+    const classifierDiag = this.classifier.getDiagnosticInfo();
+    const procReadable = classifierDiag.procReadable;
+    const classifierMode = classifierDiag.mode;
     const envProxy =
       process.env["HTTP_PROXY"] ??
       process.env["http_proxy"] ??
       process.env["HTTPS_PROXY"] ??
       process.env["https_proxy"] ??
       null;
+
+    const trackedSummary = classifierDiag.trackedCorePids
+      .slice(0, 8)
+      .map((entry) => `${entry.pid}:${entry.exe ? path.basename(entry.exe) : "?"}`)
+      .join(", ");
+    const trackedOverflow =
+      classifierDiag.trackedCorePids.length > 8
+        ? ` (+${classifierDiag.trackedCorePids.length - 8} more)`
+        : "";
+    const geminiSummary = classifierDiag.geminiDirs.join(", ");
+    const serverRootsSummary =
+      classifierDiag.serverRootDirs.length > 0
+        ? `; serverRoots=[${classifierDiag.serverRootDirs.join(", ")}]`
+        : "";
 
     const checks: DiagnosticCheckItem[] = [
       {
@@ -410,8 +428,8 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         status: classifierMode === "proc" ? "pass" : "warn",
         detail:
           classifierMode === "proc"
-            ? `Active (/proc readable, ${this.classifier.getCachedCorePids().size} core PID(s) tracked)`
-            : "Fallback to domain-based routing (/proc unavailable or non-Linux)",
+            ? `Active (${classifierDiag.trackedCorePids.length} core PID(s): ${trackedSummary || "none"}${trackedOverflow}; gemini=[${geminiSummary}]${serverRootsSummary})`
+            : `Fallback to domain-based routing (/proc unavailable or non-Linux; gemini=[${geminiSummary}])`,
       },
     ];
 
@@ -470,6 +488,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       win.socket.destroy();
     }
     this.windows.clear();
+    this.statsSubscribers.clear();
     this.leaderWindowId = null;
 
     await Promise.all([
@@ -973,6 +992,19 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         break;
       }
 
+      case "SUBSCRIBE_STATS": {
+        if (msg.enabled) {
+          this.statsSubscribers.add(msg.windowId);
+          sendNdjson(socket, {
+            type: "STATUS_UPDATE",
+            status: this.getStatusSnapshot(),
+          } satisfies DaemonToRemoteExtMessage);
+        } else {
+          this.statsSubscribers.delete(msg.windowId);
+        }
+        break;
+      }
+
       case "HEARTBEAT": {
         const win = this.windows.get(msg.windowId);
         if (win) {
@@ -1094,6 +1126,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
 
     this.windows.delete(windowId);
+    this.statsSubscribers.delete(windowId);
     this.classifier.unregisterAnchor(windowId);
 
     const wasLeader = this.leaderWindowId === windowId;
@@ -1176,24 +1209,24 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private recordConnectionStart(bucket: TrafficBucketKey): void {
     this.traffic[bucket].activeConnections += 1;
     this.traffic[bucket].totalConnections += 1;
-    this.scheduleStatusBroadcast();
+    this.scheduleTrafficBroadcast();
   }
 
   private recordConnectionEnd(bucket: TrafficBucketKey): void {
     if (this.traffic[bucket].activeConnections > 0) {
       this.traffic[bucket].activeConnections -= 1;
     }
-    this.scheduleStatusBroadcast();
+    this.scheduleTrafficBroadcast();
   }
 
   private recordBytesUp(bucket: TrafficBucketKey, bytes: number): void {
     this.traffic[bucket].bytesUp += bytes;
-    this.scheduleStatusBroadcast();
+    this.scheduleTrafficBroadcast();
   }
 
   private recordBytesDown(bucket: TrafficBucketKey, bytes: number): void {
     this.traffic[bucket].bytesDown += bytes;
-    this.scheduleStatusBroadcast();
+    this.scheduleTrafficBroadcast();
   }
 
   private broadcast(msg: DaemonToRemoteExtMessage): void {
@@ -1206,6 +1239,10 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     if (this.statusBroadcastTimer !== null) {
       clearTimeout(this.statusBroadcastTimer);
       this.statusBroadcastTimer = null;
+    }
+    if (this.trafficBroadcastTimer !== null) {
+      clearTimeout(this.trafficBroadcastTimer);
+      this.trafficBroadcastTimer = null;
     }
     if (this.windows.size === 0) {
       return;
@@ -1230,6 +1267,33 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       }
     }, 250);
     this.statusBroadcastTimer.unref?.();
+  }
+
+  private scheduleTrafficBroadcast(): void {
+    if (
+      this.statsSubscribers.size === 0 ||
+      this.trafficBroadcastTimer !== null ||
+      this.stopping
+    ) {
+      return;
+    }
+    this.trafficBroadcastTimer = setTimeout(() => {
+      this.trafficBroadcastTimer = null;
+      if (this.statsSubscribers.size === 0 || this.stopping) {
+        return;
+      }
+      const msg: DaemonToRemoteExtMessage = {
+        type: "STATUS_UPDATE",
+        status: this.getStatusSnapshot(),
+      };
+      for (const windowId of this.statsSubscribers) {
+        const win = this.windows.get(windowId);
+        if (win) {
+          sendNdjson(win.socket, msg);
+        }
+      }
+    }, 250);
+    this.trafficBroadcastTimer.unref?.();
   }
 
   private getEffectiveIdleTimeoutMs(): number {
@@ -1300,6 +1364,10 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     if (this.statusBroadcastTimer !== null) {
       clearTimeout(this.statusBroadcastTimer);
       this.statusBroadcastTimer = null;
+    }
+    if (this.trafficBroadcastTimer !== null) {
+      clearTimeout(this.trafficBroadcastTimer);
+      this.trafficBroadcastTimer = null;
     }
   }
 

@@ -230,6 +230,11 @@ export type RemoteExtToDaemonMessage =
       type: "HEARTBEAT";
       windowId: string;
       timestamp: number;
+    }
+  | {
+      type: "SUBSCRIBE_STATS";
+      windowId: string;
+      enabled: boolean;
     };
 
 export type DaemonToRemoteExtMessage =

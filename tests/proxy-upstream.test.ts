@@ -575,4 +575,97 @@ describe("proxy upstream routing (HTTP & SOCKS5)", () => {
       await Promise.all([closeServer(mockHttp.server), closeServer(mockSocks5.server)]);
     }
   });
+
+  it("distinguishes per-target 502/403 errors from genuine localProxyUnreachable and emits localProxyRecovered", async () => {
+    const echo = await startBinaryEchoServer();
+    // Healthy local HTTP proxy that rejects CONNECT with 502/403 based on target port
+    const selectiveProxy = http.createServer();
+    let rejectStatus = 502;
+    selectiveProxy.on("connect", (req, clientSocket) => {
+      clientSocket.on("error", () => {});
+      const target = req.url ?? "";
+      if (target.endsWith(`:${echo.port}`) && rejectStatus === 200) {
+        const upstream = net.connect(echo.port, "127.0.0.1", () => {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        });
+        upstream.on("error", () => clientSocket.destroy());
+      } else {
+        clientSocket.write(`HTTP/1.1 ${rejectStatus} Rejected\r\n\r\n`);
+        clientSocket.destroy();
+      }
+    });
+    const proxyPort = await listen(selectiveProxy);
+
+    const env = await setupDaemonAndWorker({
+      localProxy: { host: "127.0.0.1", port: proxyPort, type: "http" },
+    });
+
+    const reasons: Array<string | undefined> = [];
+    env.worker.on("stateChanged", (_state, _status, reason) => {
+      reasons.push(reason);
+    });
+
+    try {
+      // 1. Per-target 502 rejection MUST NOT emit localProxyUnreachable
+      rejectStatus = 502;
+      await assert.rejects(() =>
+        sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", echo.port, Buffer.from("x")),
+      );
+      assert.equal(
+        reasons.includes("localProxyUnreachable"),
+        false,
+        `Per-target 502 must not emit localProxyUnreachable, got: ${JSON.stringify(reasons)}`,
+      );
+
+      // 2. Per-target 403 rejection MUST NOT emit localProxyUnreachable
+      rejectStatus = 403;
+      await assert.rejects(() =>
+        sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", echo.port, Buffer.from("x")),
+      );
+      assert.equal(
+        reasons.includes("localProxyUnreachable"),
+        false,
+        `Per-target 403 must not emit localProxyUnreachable, got: ${JSON.stringify(reasons)}`,
+      );
+
+      // 3. Stop local proxy -> ECONNREFUSED MUST emit localProxyUnreachable
+      await closeServer(selectiveProxy);
+      await assert.rejects(() =>
+        sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", echo.port, Buffer.from("x")),
+      );
+      assert.equal(
+        reasons.includes("localProxyUnreachable"),
+        true,
+        `Expected localProxyUnreachable when local proxy is stopped, got: ${JSON.stringify(reasons)}`,
+      );
+
+      // 4. Restart local proxy on same port -> next healthy stream MUST emit localProxyRecovered
+      rejectStatus = 200;
+      await new Promise<void>((resolve, reject) => {
+        selectiveProxy.once("error", reject);
+        selectiveProxy.listen(proxyPort, "127.0.0.1", () => {
+          selectiveProxy.off("error", reject);
+          resolve();
+        });
+      });
+
+      const echoed = await sendProxyConnectAndEcho(
+        env.daemon.proxyPort,
+        "127.0.0.1",
+        echo.port,
+        Buffer.from("recovered-ok"),
+      );
+      assert.equal(echoed.toString("utf8"), "recovered-ok");
+      assert.equal(
+        reasons.includes("localProxyRecovered"),
+        true,
+        `Expected localProxyRecovered after proxy restarted, got: ${JSON.stringify(reasons)}`,
+      );
+    } finally {
+      await env.cleanup();
+      await Promise.all([closeServer(echo.server), closeServer(selectiveProxy)]);
+    }
+  });
 });

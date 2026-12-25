@@ -30,6 +30,7 @@ export interface PanelHostBridge {
   onRunDiagnostics: () => Promise<void>;
   onCopyDiagnosticsReport: () => Promise<void>;
   onDisableAndCleanup: () => Promise<void>;
+  onDispose?: () => void;
 }
 
 export interface TetherPanelController extends vscode.Disposable {
@@ -629,6 +630,13 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
   );
 
   let disposed = false;
+  let disposeNotified = false;
+  const notifyDisposeOnce = (): void => {
+    if (!disposeNotified) {
+      disposeNotified = true;
+      bridge.onDispose?.();
+    }
+  };
   panel.webview.html = buildPanelHtml(locale, nonce);
 
   const messageSub = panel.webview.onDidReceiveMessage((raw: unknown) => {
@@ -663,6 +671,7 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
   const disposeSub = panel.onDidDispose(() => {
     disposed = true;
     messageSub.dispose();
+    notifyDisposeOnce();
   });
 
   return {
@@ -682,6 +691,7 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
         messageSub.dispose();
         disposeSub.dispose();
         panel.dispose();
+        notifyDisposeOnce();
       }
     },
   };

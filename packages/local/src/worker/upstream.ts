@@ -9,14 +9,43 @@ const MAX_HTTP_HEADER_BYTES = 16 * 1024;
 const HEADER_TERMINATOR = Buffer.from("\r\n\r\n", "ascii");
 const LINE_TERMINATOR = Buffer.from("\r\n", "ascii");
 
+const LOCAL_PROXY_UNREACHABLE_CODES = new Set([
+  "PROXY_TCP_CONNECT_FAILED",
+  "PROXY_CONNECT_TIMEOUT",
+  "SOCKS5_GREETING_FAILED",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+]);
+
 export class UpstreamConnectError extends Error {
   readonly code: string;
+  readonly isLocalProxyUnreachable: boolean;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, isLocalProxyUnreachable = false) {
     super(message);
     this.name = "UpstreamConnectError";
     this.code = code;
+    this.isLocalProxyUnreachable = isLocalProxyUnreachable;
   }
+}
+
+/**
+ * Returns `true` ONLY when the error indicates the local upstream proxy itself
+ * is unreachable (TCP connect failed/timed out or SOCKS5 greeting failed),
+ * NOT when the local proxy responded with a per-target error (e.g. HTTP 502/403/504
+ * or SOCKS5 target host unreachable).
+ */
+export function isLocalProxyUnreachableError(err: unknown): boolean {
+  if (err instanceof UpstreamConnectError) {
+    return err.isLocalProxyUnreachable || LOCAL_PROXY_UNREACHABLE_CODES.has(err.code);
+  }
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" && LOCAL_PROXY_UNREACHABLE_CODES.has(code);
+  }
+  return false;
 }
 
 export interface UpstreamConnection {
@@ -223,8 +252,9 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
     const onError = (err: Error): void => {
       fail(
         new UpstreamConnectError(
-          "UPSTREAM_CONNECT_FAILED",
+          "PROXY_TCP_CONNECT_FAILED",
           `Failed to connect to local proxy ${formatHostPort(host, port)}: ${err.message}`,
+          true,
         ),
       );
     };
@@ -232,8 +262,9 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
     const onClose = (): void => {
       fail(
         new UpstreamConnectError(
-          "UPSTREAM_CONNECT_FAILED",
+          "PROXY_TCP_CONNECT_FAILED",
           `Connection to local proxy ${formatHostPort(host, port)} closed before establishing`,
+          true,
         ),
       );
     };
@@ -243,8 +274,9 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
         ? setTimeout(() => {
             fail(
               new UpstreamConnectError(
-                "UPSTREAM_TIMEOUT",
+                "PROXY_CONNECT_TIMEOUT",
                 `Timed out connecting to local proxy ${formatHostPort(host, port)} after ${timeoutMs}ms`,
+                true,
               ),
             );
           }, timeoutMs)
@@ -609,19 +641,30 @@ export async function connectViaSocks5Proxy(
   try {
     // 1. Greeting: VER=0x05, NMETHODS=0x01, METHODS=[0x00 (NO AUTH)]
     socket.write(Buffer.from([0x05, 0x01, 0x00]));
-    const methodReply = await reader.readExact(2, deadlineMs);
+    let methodReply: Buffer;
+    try {
+      methodReply = await reader.readExact(2, deadlineMs);
+    } catch (err) {
+      throw new UpstreamConnectError(
+        "SOCKS5_GREETING_FAILED",
+        `SOCKS5 greeting with local proxy failed: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+    }
     const replyVer = methodReply[0];
     const replyMethod = methodReply[1];
     if (replyVer !== 0x05) {
       throw new UpstreamConnectError(
-        "SOCKS5_PROTOCOL_ERROR",
+        "SOCKS5_GREETING_FAILED",
         `Unexpected SOCKS5 version in greeting reply: 0x${(replyVer ?? 0).toString(16)}`,
+        true,
       );
     }
     if (replyMethod !== 0x00) {
       throw new UpstreamConnectError(
-        "SOCKS5_AUTH_UNSUPPORTED",
+        "SOCKS5_GREETING_FAILED",
         `SOCKS5 proxy rejected NO AUTH (selected method 0x${(replyMethod ?? 0).toString(16)})`,
+        true,
       );
     }
 

@@ -12,6 +12,11 @@ export const CMD_LOCAL_DISCONNECT_TUNNEL = "antigravityTether.internal.local.dis
 export const CMD_LOCAL_GET_STATUS = "antigravityTether.internal.local.getStatus" as const;
 export const CMD_LOCAL_PROBE_PROXY = "antigravityTether.internal.local.probeProxy" as const;
 export const CMD_LOCAL_NOTIFY_REMOTE_STATE = "antigravityTether.internal.local.notifyRemoteState" as const;
+export const CMD_REMOTE_SHOW_MENU = "antigravityTether.internal.remote.showMenu" as const;
+
+// Status bar item metadata
+export const STATUS_BAR_ITEM_ID = "antigravityTether.status" as const;
+export const STATUS_BAR_ITEM_NAME = "Antigravity Tether" as const;
 
 // User-facing VS Code command IDs
 export const CMD_OPEN_PANEL = "antigravityTether.openPanel" as const;

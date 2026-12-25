@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LocalTunnelWorker } from "../packages/local/src/worker/local-tunnel-worker.ts";
-import { ProcClassifier } from "../packages/remote/src/worker/proc-classifier.ts";
+import {
+  detectRunningAgyPids,
+  ProcClassifier,
+} from "../packages/remote/src/worker/proc-classifier.ts";
 import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-worker.ts";
 import {
   NdjsonFramer,
@@ -349,6 +352,206 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       worker.shutdown();
       await daemon.shutdown("test-done");
       await Promise.all([closeServer(localProxy), closeServer(target)]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles symlinked .gemini/agy/serverRoot, cmdline argv[0] fallback, and anchor-bounded shell-ancestor checks", () => {
+    const root = mkdtempSync(join(tmpdir(), "at-proc-symlink-"));
+    try {
+      const procRoot = join(root, "proc");
+      const homeDir = join(root, "home");
+      const persistedDir = join(root, "persisted");
+      const realGemini = join(persistedDir, ".gemini");
+      const realGeminiBin = join(realGemini, "bin");
+      const realAgy = join(realGeminiBin, "agy-real");
+      const realServerRoot = join(persistedDir, "ide-server");
+      const realServerBin = join(realServerRoot, "bin");
+      const realServerNode = join(realServerBin, "node");
+      const realLangServer = join(realServerBin, "language_server");
+      const linkedServerRoot = join(homeDir, ".ide-server");
+
+      mkdirSync(join(procRoot, "net"), { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(realGeminiBin, { recursive: true });
+      mkdirSync(realServerBin, { recursive: true });
+
+      writeFileSync(join(procRoot, "net", "tcp"), "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+      writeFileSync(realAgy, "");
+      writeFileSync(join(realServerRoot, "product.json"), JSON.stringify({ ideVersion: "2.6.0" }));
+      writeFileSync(realServerNode, "");
+      writeFileSync(realLangServer, "");
+
+      // Symlinks mimicking Docker /root/.gemini -> /persisted/.gemini & symlinked agy binary & serverRoot
+      symlinkSync(realGemini, join(homeDir, ".gemini"));
+      symlinkSync(realAgy, join(realGeminiBin, "agy"));
+      symlinkSync(realServerRoot, linkedServerRoot);
+
+      const writeMockProc = (pid: number, comm: string, ppid: number, exe: string, cmdline?: string): void => {
+        const pidDir = join(procRoot, String(pid));
+        mkdirSync(join(pidDir, "fd"), { recursive: true });
+        writeFileSync(join(pidDir, "stat"), `${pid} (${comm}) S ${ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n`);
+        symlinkSync(exe, join(pidDir, "exe"));
+        if (cmdline !== undefined) {
+          writeFileSync(join(pidDir, "cmdline"), cmdline);
+        }
+      };
+
+      // Remote-SSH tree: sshd (100) -> sh (101) -> node Remote Server (102, anchor.ppid) -> node ExtHost (103, anchor.pid) -> language_server (104)
+      writeMockProc(100, "sshd", 1, "/usr/sbin/sshd");
+      writeMockProc(101, "sh", 100, "/bin/sh");
+      writeMockProc(102, "node", 101, realServerNode);
+      writeMockProc(103, "node", 102, realServerNode);
+      writeMockProc(104, "language_server", 103, realLangServer);
+
+      // Terminal tree: Remote Server (102) -> ptyHost (105) -> bash (106) -> curl/node (107 using server binary under shell!)
+      writeMockProc(105, "node", 102, realServerNode);
+      writeMockProc(106, "bash", 105, "/bin/bash");
+      writeMockProc(107, "node", 106, realServerNode);
+
+      // agy via realpath exe (201)
+      writeMockProc(201, "agy", 103, realAgy);
+      // agy via cmdline argv[0] fallback where exe points to wrapper /usr/bin/env (202)
+      writeMockProc(202, "env", 103, "/usr/bin/env", `${join(homeDir, ".gemini", "bin", "agy")}\0--serve\0`);
+
+      // detectRunningAgyPids picks up BOTH realpath-symlinked agy and cmdline argv[0] wrapper
+      const agyPids = detectRunningAgyPids({ procRoot, homeDir, platform: "linux" });
+      assert.deepEqual(agyPids, [201, 202]);
+
+      const classifier = new ProcClassifier({ procRoot, homeDir, platform: "linux" });
+      // Register anchor using symlinked server path
+      classifier.registerAnchor({
+        windowId: "win-mock",
+        pid: 103,
+        ppid: 102,
+        execPath: join(linkedServerRoot, "bin", "node"),
+      });
+
+      const diag = classifier.getDiagnosticInfo();
+      const trackedSet = new Set(diag.trackedCorePids.map((p) => p.pid));
+      assert.ok(trackedSet.has(102), "Remote Server anchor.ppid should be tracked");
+      assert.ok(trackedSet.has(103), "ExtHost anchor.pid should be tracked");
+      assert.ok(trackedSet.has(104), "language_server under sshd->sh->RemoteServer->ExtHost MUST be tracked (not excluded by sh above anchor!)");
+      assert.ok(trackedSet.has(201), "agy via realpath symlink MUST be tracked");
+      assert.ok(trackedSet.has(202), "agy via cmdline argv[0] fallback MUST be tracked");
+      assert.equal(trackedSet.has(106), false, "bash shell must NOT be tracked");
+      assert.equal(trackedSet.has(107), false, "process under ptyHost->bash MUST be excluded as terminal");
+
+      // Verify diagnostic info exposes canonical .gemini realpath and both serverRoot dirs
+      assert.ok(diag.geminiDirs.includes(realGemini), "geminiDirs should include canonical realpath");
+      assert.ok(diag.serverRootDirs.includes(realServerRoot), "serverRootDirs should include canonical realpath");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("gates traffic STATUS_UPDATE broadcasts behind SUBSCRIBE_STATS and includes classifier diagnostics", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-substats-test-"));
+    const socketPath = join(dir, "substats.sock");
+
+    const target = http.createServer((req, res) => {
+      const body = `stats-ok:${req.url ?? "/"}`;
+      res.writeHead(200, { "Content-Length": Buffer.byteLength(body), Connection: "close" });
+      res.end(body);
+    });
+    const targetPort = await listen(target);
+
+    const classifier = new ProcClassifier({ forceUnavailable: false });
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      classifier,
+      idleTimeoutMs: 60_000,
+      bootQueueTimeoutMs: 5_000,
+      pingIntervalMs: 0,
+      config: {
+        proxyAgentTerminal: false,
+        noProxy: [],
+        directDomains: ["127.0.0.1"],
+        proxyDomains: [],
+      },
+    });
+
+    let udsSock: net.Socket | null = null;
+    try {
+      await daemon.start();
+
+      // Track ALL STATUS_UPDATE messages received on the UDS socket
+      const socket = net.createConnection(socketPath);
+      udsSock = socket;
+      const statusUpdates: DaemonToRemoteExtMessage[] = [];
+      const allMessages: DaemonToRemoteExtMessage[] = [];
+      const framer = new NdjsonFramer({
+        onMessage: (raw) => {
+          const msg = raw as DaemonToRemoteExtMessage;
+          allMessages.push(msg);
+          if (msg.type === "STATUS_UPDATE") {
+            statusUpdates.push(msg);
+          }
+        },
+      });
+      socket.on("data", (c: Buffer) => framer.push(c));
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+
+      sendNdjson(socket, {
+        type: "HELLO",
+        windowId: "win-stats",
+        pid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(statusUpdates.length, 0, "No traffic STATUS_UPDATE before subscribing");
+
+      // 1. Traffic while UNSUBSCRIBED -> ZERO STATUS_UPDATE broadcasts!
+      await sendProxyGet(daemon.proxyPort, `http://127.0.0.1:${targetPort}/unsub-1`);
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(statusUpdates.length, 0, "Traffic must NOT emit STATUS_UPDATE when unsubscribed");
+
+      // 2. Subscribe -> immediate STATUS_UPDATE + live update on traffic
+      sendNdjson(socket, {
+        type: "SUBSCRIBE_STATS",
+        windowId: "win-stats",
+        enabled: true,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      const afterSubCount = statusUpdates.length;
+      assert.ok(afterSubCount >= 1, "SUBSCRIBE_STATS enabled=true must emit immediate STATUS_UPDATE");
+
+      await sendProxyGet(daemon.proxyPort, `http://127.0.0.1:${targetPort}/sub-1`);
+      await new Promise((r) => setTimeout(r, 320));
+      assert.ok(statusUpdates.length > afterSubCount, "Traffic must emit STATUS_UPDATE while subscribed");
+
+      // 3. Unsubscribe -> traffic stops emitting STATUS_UPDATE
+      sendNdjson(socket, {
+        type: "SUBSCRIBE_STATS",
+        windowId: "win-stats",
+        enabled: false,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const afterUnsubCount = statusUpdates.length;
+      await sendProxyGet(daemon.proxyPort, `http://127.0.0.1:${targetPort}/unsub-2`);
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(statusUpdates.length, afterUnsubCount, "Traffic must NOT emit STATUS_UPDATE after unsubscribing");
+
+      // 4. RUN_DIAGNOSTICS includes tracked core PIDs and .gemini path details
+      sendNdjson(socket, { type: "RUN_DIAGNOSTICS", requestId: "diag-1" });
+      await new Promise((r) => setTimeout(r, 60));
+      const diagReply = allMessages.find(
+        (m) => m.type === "DIAGNOSTICS_RESULT" && m.requestId === "diag-1",
+      );
+      assert.ok(diagReply && diagReply.type === "DIAGNOSTICS_RESULT");
+      const procCheck = diagReply.result.checks.find((c) => c.id === "procClassifier");
+      assert.ok(procCheck, "Expected procClassifier check in diagnostics");
+      assert.ok(procCheck.detail.includes("gemini=["), `Expected gemini path details, got: ${procCheck.detail}`);
+      assert.ok(procCheck.detail.includes(String(process.pid)), `Expected tracked PID ${process.pid} in: ${procCheck.detail}`);
+    } finally {
+      udsSock?.destroy();
+      await daemon.shutdown("test-done");
+      await closeServer(target);
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -30,6 +30,7 @@ import type {
 import {
   UpstreamConnectError,
   connectUpstream,
+  isLocalProxyUnreachableError,
   probeLocalProxy as probeLocalProxyImpl,
 } from "./upstream.ts";
 
@@ -198,6 +199,7 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
   private connectionGeneration = 0;
   private manualDisconnect = false;
   private shuttingDown = false;
+  private proxyMarkedUnreachable = false;
 
   constructor(options?: LocalTunnelWorkerOptions) {
     super();
@@ -496,6 +498,12 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
           return;
         }
 
+        if (this.proxyMarkedUnreachable) {
+          this.proxyMarkedUnreachable = false;
+          this.lastError = null;
+          this.emitStateChanged("localProxyRecovered");
+        }
+
         accept();
         this.bridgeStream(stream, conn.socket, conn.initialData, conn.outboundTransform);
       },
@@ -508,7 +516,10 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
         reject(code, message);
         this.lastError = message;
         this.log("warn", `Upstream connect failed for ${target.host}:${target.port}: ${message}`);
-        this.emitStateChanged("localProxyUnreachable");
+        if (isLocalProxyUnreachableError(err)) {
+          this.proxyMarkedUnreachable = true;
+          this.emitStateChanged("localProxyUnreachable");
+        }
       },
     );
   }

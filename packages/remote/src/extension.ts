@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import * as vscode from "vscode";
 import {
+  CMD_CONFIGURE_LOCAL_PROXY,
   CMD_DISABLE_AND_CLEANUP,
   CMD_LOCAL_CONNECT_TUNNEL,
   CMD_LOCAL_DISCONNECT_TUNNEL,
@@ -12,6 +13,7 @@ import {
   CMD_OPEN_PANEL,
   CMD_RECONNECT,
   CMD_RELOAD_WINDOW,
+  CMD_REMOTE_SHOW_MENU,
   CMD_RUN_DIAGNOSTICS,
   CMD_TOGGLE_PROXY_AGENT_TERMINAL,
   CONFIG_SECTION,
@@ -37,6 +39,7 @@ import {
   type RemoteDiagnosticsResult,
   type RemoteExtToDaemonMessage,
   type RemoteRuntimeConfig,
+  type RemoteStateNotification,
 } from "@antigravity-tether/shared";
 import { ensureRemoteDaemon, type EnsureRemoteDaemonResult } from "./early-bind.ts";
 import { detectRunningAgyPids } from "./worker/proc-classifier.ts";
@@ -46,7 +49,6 @@ import type {
   TetherPanelController,
 } from "./panel.ts";
 
-const CMD_INTERNAL_SHOW_MENU = "antigravityTether.internal.remote.showMenu";
 const STATE_KEY_SAVED_HTTP_SETTINGS = "antigravityTether.savedHttpSettings.v1";
 
 interface SavedHttpSettings {
@@ -146,7 +148,6 @@ class RemoteExtensionController implements vscode.Disposable {
   private readonly locale: "en" | "zh";
   private readonly windowId: string = randomUUID();
   private readonly extensionVersion: string;
-  private readonly statusBarItem: vscode.StatusBarItem;
 
   private runtimeConfig: RemoteRuntimeConfig;
   private udsSocket: net.Socket | null = null;
@@ -158,10 +159,10 @@ class RemoteExtensionController implements vscode.Disposable {
   private localProbe: LocalProbeResult | null = null;
   private lastDiagnostics: FullDiagnosticsReport | null = null;
   private runningDiagnostics = false;
-  private localProxyDown = false;
   private disabled = false;
   private disposed = false;
   private missingLocalNotified = false;
+  private lastNotifiedLocalStateKey: string | null = null;
 
   private panel: TetherPanelController | null = null;
   private readonly pendingRequests = new Map<string, PendingIpcRequest>();
@@ -174,18 +175,12 @@ class RemoteExtensionController implements vscode.Disposable {
     this.locale = resolveLocale(vscode.env.language);
     this.runtimeConfig = initialConfig;
     const pkgJson = context.extension.packageJSON as { version?: unknown } | undefined;
-    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.1.0";
-
-    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    this.statusBarItem.command = CMD_INTERNAL_SHOW_MENU;
-    this.statusBarItem.show();
-    this.updateStatusBar();
+    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.1.1";
   }
 
   register(subscriptions: vscode.Disposable[]): void {
     subscriptions.push(
-      this.statusBarItem,
-      vscode.commands.registerCommand(CMD_INTERNAL_SHOW_MENU, () => this.showQuickPickMenu()),
+      vscode.commands.registerCommand(CMD_REMOTE_SHOW_MENU, () => this.showQuickPickMenu()),
       vscode.commands.registerCommand(CMD_OPEN_PANEL, () => this.openPanel()),
       vscode.commands.registerCommand(CMD_TOGGLE_PROXY_AGENT_TERMINAL, () =>
         this.toggleProxyAgentTerminal(),
@@ -219,7 +214,7 @@ class RemoteExtensionController implements vscode.Disposable {
         this.checkColdStartRunningAgy();
       }
     } catch (_err) {
-      this.updateStatusBar();
+      this.syncPanelAndLocalState();
       this.scheduleDaemonReconnect();
     }
   }
@@ -230,14 +225,16 @@ class RemoteExtensionController implements vscode.Disposable {
     }
     this.disposed = true;
     this.stopTimers();
+    this.sendStatsSubscription(false);
     this.rejectAllPending(new Error("Extension deactivated"));
     if (this.udsSocket) {
       this.udsSocket.destroy();
       this.udsSocket = null;
     }
     if (this.panel) {
-      this.panel.dispose();
+      const activePanel = this.panel;
       this.panel = null;
+      activePanel.dispose();
     }
   }
 
@@ -249,6 +246,16 @@ class RemoteExtensionController implements vscode.Disposable {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private sendStatsSubscription(enabled: boolean): void {
+    if (this.udsSocket && !this.udsSocket.destroyed) {
+      sendNdjson(this.udsSocket, {
+        type: "SUBSCRIBE_STATS",
+        windowId: this.windowId,
+        enabled,
+      } satisfies RemoteExtToDaemonMessage);
     }
   }
 
@@ -410,6 +417,9 @@ class RemoteExtensionController implements vscode.Disposable {
           config: this.runtimeConfig,
         };
         sendNdjson(socket, helloMsg);
+        if (this.panel) {
+          this.sendStatsSubscription(true);
+        }
         this.startHeartbeatLoop();
         resolve();
       });
@@ -431,7 +441,14 @@ class RemoteExtensionController implements vscode.Disposable {
           this.heartbeatTimer = null;
         }
         if (!this.disposed && !this.disabled) {
-          this.updateStatusBar();
+          if (this.remoteStatus) {
+            this.remoteStatus = {
+              ...this.remoteStatus,
+              tunnelState: "reconnecting",
+              tunnelRttMs: null,
+            };
+          }
+          this.syncPanelAndLocalState();
           this.scheduleDaemonReconnect();
         }
       });
@@ -498,7 +515,6 @@ class RemoteExtensionController implements vscode.Disposable {
           this.activeTokenHex = msg.tokenHex;
           void this.establishReverseTunnel(msg.tunnelPort, msg.tokenHex);
         }
-        this.updateStatusBar();
         this.syncPanelAndLocalState();
         break;
       }
@@ -512,20 +528,24 @@ class RemoteExtensionController implements vscode.Disposable {
         } else if (msg.role === "standby") {
           this.activeTokenHex = "";
         }
-        this.updateStatusBar();
         this.syncPanelAndLocalState();
         break;
       }
 
       case "TUNNEL_LOST": {
-        this.updateStatusBar();
+        if (this.remoteStatus) {
+          this.remoteStatus = {
+            ...this.remoteStatus,
+            tunnelState: "reconnecting",
+            tunnelRttMs: null,
+          };
+        }
         this.syncPanelAndLocalState();
         break;
       }
 
       case "STATUS_UPDATE": {
         this.remoteStatus = msg.status;
-        this.updateStatusBar();
         this.syncPanelAndLocalState();
         break;
       }
@@ -580,6 +600,9 @@ class RemoteExtensionController implements vscode.Disposable {
       try {
         await vscode.commands.executeCommand(CMD_LOCAL_CONNECT_TUNNEL, payload);
         this.missingLocalNotified = false;
+        // Local extension is now guaranteed active: push latest state immediately
+        this.lastNotifiedLocalStateKey = null;
+        this.syncPanelAndLocalState();
         void this.refreshLocalStatus();
         return;
       } catch (err) {
@@ -605,15 +628,9 @@ class RemoteExtensionController implements vscode.Disposable {
       const { status, lastProbe } = unwrapLocalStatusResponse(raw);
       if (status) {
         this.localStatus = status;
-        const errLower = (status.lastError ?? "").toLowerCase();
-        this.localProxyDown =
-          errLower.includes("econnrefused") ||
-          errLower.includes("local proxy") ||
-          errLower.includes("unreachable");
       }
       if (lastProbe) {
         this.localProbe = lastProbe;
-        this.localProxyDown = !lastProbe.ok;
       }
     } catch {
       // Local extension may not be installed or active yet
@@ -625,33 +642,47 @@ class RemoteExtensionController implements vscode.Disposable {
       );
       if (probe && typeof probe === "object") {
         this.localProbe = probe;
-        this.localProxyDown = !probe.ok;
       }
     } catch {
       // Best-effort probe
     }
 
-    this.updateStatusBar();
     this.panel?.postState(this.getPanelState());
   }
 
   private syncPanelAndLocalState(): void {
-    this.panel?.postState(this.getPanelState());
-    if (this.remoteStatus) {
-      void Promise.resolve(
-        vscode.commands.executeCommand(CMD_LOCAL_NOTIFY_REMOTE_STATE, {
-          windowId: this.windowId,
-          role: this.role,
-          tunnelState: this.remoteStatus.tunnelState,
-          proxyAgentTerminal: this.remoteStatus.proxyAgentTerminal,
-          remoteProxyPort: this.remoteStatus.proxyPort,
-          tunnelPort: this.remoteStatus.tunnelPort,
-          disabled: this.disabled,
-        }),
-      ).catch(() => {
-        // Ignore if local extension isn't active
-      });
+    if (this.panel) {
+      this.panel.postState(this.getPanelState());
     }
+
+    const payload: RemoteStateNotification = {
+      windowId: this.windowId,
+      role: this.role,
+      tunnelState: this.disabled
+        ? "disconnected"
+        : (this.remoteStatus?.tunnelState ?? "connecting"),
+      tunnelRttMs: this.disabled ? null : (this.remoteStatus?.tunnelRttMs ?? null),
+      proxyAgentTerminal: this.runtimeConfig.proxyAgentTerminal,
+      classifierMode: this.remoteStatus?.classifierMode,
+      remoteProxyPort: this.remoteStatus?.proxyPort ?? this.runtimeConfig.remoteProxyPort,
+      tunnelPort: this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort,
+      disabled: this.disabled,
+    };
+
+    const stateKey = JSON.stringify(payload);
+    if (stateKey === this.lastNotifiedLocalStateKey) {
+      return;
+    }
+    this.lastNotifiedLocalStateKey = stateKey;
+
+    void Promise.resolve(
+      vscode.commands.executeCommand(CMD_LOCAL_NOTIFY_REMOTE_STATE, payload),
+    ).catch(() => {
+      // Local extension may still be activating; allow retry on next state update
+      if (this.lastNotifiedLocalStateKey === stateKey) {
+        this.lastNotifiedLocalStateKey = null;
+      }
+    });
   }
 
   private sendDaemonRequest(
@@ -708,8 +739,7 @@ class RemoteExtensionController implements vscode.Disposable {
       } satisfies RemoteExtToDaemonMessage);
     }
 
-    this.updateStatusBar();
-    this.panel?.postState(this.getPanelState());
+    this.syncPanelAndLocalState();
   }
 
   private async toggleProxyAgentTerminal(): Promise<void> {
@@ -726,13 +756,12 @@ class RemoteExtensionController implements vscode.Disposable {
       } satisfies RemoteExtToDaemonMessage);
     }
 
-    this.updateStatusBar();
-    this.panel?.postState(this.getPanelState());
+    this.syncPanelAndLocalState();
   }
 
   private async reconnectTunnel(): Promise<void> {
     this.disabled = false;
-    this.localProxyDown = false;
+    this.syncPanelAndLocalState();
 
     if (!this.udsSocket || this.udsSocket.destroyed) {
       const res = await ensureRemoteDaemon({
@@ -800,7 +829,6 @@ class RemoteExtensionController implements vscode.Disposable {
     this.remoteStatus = null;
     this.role = null;
     this.activeTokenHex = "";
-    this.updateStatusBar();
     this.syncPanelAndLocalState();
 
     void vscode.window.showInformationMessage(t(this.locale, "notify.cleanupComplete"));
@@ -906,7 +934,6 @@ class RemoteExtensionController implements vscode.Disposable {
       if (probe && typeof probe === "object") {
         localProbe = probe;
         this.localProbe = probe;
-        this.localProxyDown = !probe.ok;
       }
     } catch {
       // Local extension missing or busy
@@ -951,8 +978,7 @@ class RemoteExtensionController implements vscode.Disposable {
 
     this.lastDiagnostics = report;
     this.runningDiagnostics = false;
-    this.updateStatusBar();
-    this.panel?.postState(this.getPanelState());
+    this.syncPanelAndLocalState();
 
     if (showToast) {
       void vscode.window.showInformationMessage(t(this.locale, "diag.summary", report.summary));
@@ -995,9 +1021,14 @@ class RemoteExtensionController implements vscode.Disposable {
         void vscode.window.showInformationMessage(t(this.locale, "notify.reportCopied"));
       },
       onDisableAndCleanup: () => this.disableAndCleanup(),
+      onDispose: () => {
+        this.panel = null;
+        this.sendStatsSubscription(false);
+      },
     });
 
     this.panel = created;
+    this.sendStatsSubscription(true);
     this.panel.postState(this.getPanelState());
     void this.refreshLocalStatus();
   }
@@ -1036,6 +1067,17 @@ class RemoteExtensionController implements vscode.Disposable {
         action: () => this.reconnectTunnel(),
       },
       {
+        label: `$(settings-gear) ${t(this.locale, "quickPick.configureLocalProxy")}`,
+        description: t(this.locale, "quickPick.configureLocalProxyDesc"),
+        action: async () => {
+          try {
+            await vscode.commands.executeCommand(CMD_CONFIGURE_LOCAL_PROXY);
+          } catch {
+            void vscode.window.showWarningMessage(t(this.locale, "notify.missingLocalExt"));
+          }
+        },
+      },
+      {
         label: `$(trash) ${t(this.locale, "quickPick.disableAndCleanup")}`,
         description: t(this.locale, "quickPick.disableAndCleanupDesc"),
         action: () => this.disableAndCleanup(),
@@ -1063,62 +1105,6 @@ class RemoteExtensionController implements vscode.Disposable {
       diagnostics: this.lastDiagnostics,
       runningDiagnostics: this.runningDiagnostics,
     };
-  }
-
-  private updateStatusBar(): void {
-    const termState = this.runtimeConfig.proxyAgentTerminal
-      ? t(this.locale, "statusBar.terminalProxyOn")
-      : t(this.locale, "statusBar.terminalProxyOff");
-
-    if (this.disabled) {
-      this.statusBarItem.text = `$(circle-slash) ${t(this.locale, "statusBar.disabled")}`;
-      this.statusBarItem.tooltip = t(this.locale, "statusBar.tooltip", {
-        state: "disabled",
-        terminalProxy: termState,
-      });
-      this.statusBarItem.backgroundColor = undefined;
-      return;
-    }
-
-    if (this.localProxyDown) {
-      this.statusBarItem.text =
-        this.locale === "zh"
-          ? "$(warning) Tether: 本地代理异常"
-          : "$(warning) Tether: local proxy down";
-      this.statusBarItem.tooltip = t(this.locale, "statusBar.tooltip", {
-        state: "local proxy down",
-        terminalProxy: termState,
-      });
-      this.statusBarItem.backgroundColor = new vscode.ThemeColor(
-        "statusBarItem.warningBackground",
-      );
-      return;
-    }
-
-    const tunnelState = this.remoteStatus?.tunnelState ?? "connecting";
-    this.statusBarItem.backgroundColor = undefined;
-
-    if (this.role === "standby" && tunnelState === "connected") {
-      this.statusBarItem.text = `$(eye) ${t(this.locale, "statusBar.standby")}`;
-    } else if (tunnelState === "connected") {
-      const modeTag = this.runtimeConfig.proxyAgentTerminal ? "all" : "agy";
-      const rtt = this.remoteStatus?.tunnelRttMs;
-      this.statusBarItem.text =
-        rtt !== null && rtt !== undefined
-          ? `$(plug) Tether: ${modeTag} (${rtt}ms)`
-          : `$(plug) Tether: ${modeTag}`;
-    } else if (tunnelState === "reconnecting") {
-      this.statusBarItem.text = `$(sync~spin) ${t(this.locale, "statusBar.reconnecting")}`;
-    } else if (tunnelState === "connecting") {
-      this.statusBarItem.text = `$(sync~spin) ${t(this.locale, "statusBar.connecting")}`;
-    } else {
-      this.statusBarItem.text = `$(debug-disconnect) ${t(this.locale, "statusBar.disconnected")}`;
-    }
-
-    this.statusBarItem.tooltip = t(this.locale, "statusBar.tooltip", {
-      state: tunnelState,
-      terminalProxy: termState,
-    });
   }
 }
 

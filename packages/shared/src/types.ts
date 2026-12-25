@@ -88,6 +88,18 @@ export interface ConnectTunnelPayload {
   localProxy?: LocalProxyConfig;
 }
 
+export interface RemoteStateNotification {
+  windowId?: string;
+  role: DaemonRole | null;
+  tunnelState: TunnelState;
+  tunnelRttMs: number | null;
+  proxyAgentTerminal: boolean;
+  classifierMode?: ClassifierMode;
+  remoteProxyPort?: number;
+  tunnelPort?: number;
+  disabled: boolean;
+}
+
 export type DiagnosticCheckStatus = "pass" | "warn" | "fail" | "skip";
 
 export interface DiagnosticCheckItem {

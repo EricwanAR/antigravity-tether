@@ -28,6 +28,25 @@ export interface ConnectionEndpointInfo {
   localPort?: number;
 }
 
+export interface TrackedCorePidInfo {
+  pid: number;
+  exe: string | null;
+}
+
+export interface ProcClassifierDiagnosticInfo {
+  mode: ClassifierMode;
+  procReadable: boolean;
+  geminiDirs: string[];
+  serverRootDirs: string[];
+  trackedCorePids: TrackedCorePidInfo[];
+}
+
+interface ResolvedGeminiPaths {
+  geminiDirs: string[];
+  geminiBinDirs: string[];
+  agyExePaths: string[];
+}
+
 const SHELL_NAMES = new Set<string>([
   "sh",
   "bash",
@@ -47,6 +66,14 @@ const SHELL_NAMES = new Set<string>([
 function stripDeletedSuffix(exePath: string): string {
   const suffix = " (deleted)";
   return exePath.endsWith(suffix) ? exePath.slice(0, -suffix.length) : exePath;
+}
+
+function safeRealpath(targetPath: string): string | null {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
 }
 
 function isLittleEndian(): boolean {
@@ -254,21 +281,124 @@ function readProcStatPpidAndComm(
   return { comm, ppid: ppidNum };
 }
 
+function readProcExe(procRoot: string, pid: number): string | null {
+  try {
+    return stripDeletedSuffix(fs.readlinkSync(path.join(procRoot, String(pid), "exe")));
+  } catch {
+    return null;
+  }
+}
+
+function readProcCmdlineArgv0(procRoot: string, pid: number): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(procRoot, String(pid), "cmdline"));
+    if (raw.length === 0) {
+      return null;
+    }
+    const nulIdx = raw.indexOf(0);
+    const slice = nulIdx === -1 ? raw : raw.subarray(0, nulIdx);
+    const argv0 = slice.toString("utf8").trim();
+    return argv0.length > 0 ? argv0 : null;
+  } catch {
+    return null;
+  }
+}
+
 function isPathInsideDir(targetPath: string, dirPath: string): boolean {
   const normTarget = path.resolve(targetPath);
   const normDir = path.resolve(dirPath);
   return normTarget === normDir || normTarget.startsWith(`${normDir}${path.sep}`);
 }
 
-function isAgyExecutable(exePath: string, homeDir: string): boolean {
-  const geminiBinDir = path.join(homeDir, ".gemini", "bin");
-  if (isPathInsideDir(exePath, geminiBinDir)) {
+/**
+ * Resolves BOTH logical and canonical `realpathSync` paths for `~/.gemini`, `~/.gemini/bin`,
+ * and `~/.gemini/bin/agy` so symlinked home/dev directories (e.g. Docker `/root/.gemini -> ...`)
+ * match kernel `/proc/<pid>/exe` realpaths reliably.
+ */
+function resolveGeminiPaths(homeDir: string): ResolvedGeminiPaths {
+  const geminiSet = new Set<string>();
+  const binSet = new Set<string>();
+  const agySet = new Set<string>();
+
+  const logicalGemini = path.resolve(homeDir, ".gemini");
+  const logicalBin = path.resolve(homeDir, ".gemini", "bin");
+  const logicalAgy = path.resolve(homeDir, ".gemini", "bin", "agy");
+
+  geminiSet.add(logicalGemini);
+  binSet.add(logicalBin);
+  agySet.add(logicalAgy);
+
+  const realGemini = safeRealpath(logicalGemini);
+  if (realGemini) {
+    geminiSet.add(realGemini);
+    binSet.add(path.resolve(realGemini, "bin"));
+    agySet.add(path.resolve(realGemini, "bin", "agy"));
+  }
+
+  const realBin = safeRealpath(logicalBin);
+  if (realBin) {
+    binSet.add(realBin);
+    agySet.add(path.resolve(realBin, "agy"));
+  }
+
+  const realAgy = safeRealpath(logicalAgy);
+  if (realAgy) {
+    agySet.add(realAgy);
+  }
+
+  return {
+    geminiDirs: [...geminiSet],
+    geminiBinDirs: [...binSet],
+    agyExePaths: [...agySet],
+  };
+}
+
+function isAgyExecutable(exePath: string, geminiPaths: ResolvedGeminiPaths): boolean {
+  const normExe = path.resolve(exePath);
+
+  if (geminiPaths.agyExePaths.includes(normExe)) {
     return true;
   }
-  const geminiDir = path.join(homeDir, ".gemini");
-  if (isPathInsideDir(exePath, geminiDir)) {
-    const base = path.basename(exePath).toLowerCase();
-    if (base.startsWith("agy") || base.startsWith("language_server")) {
+
+  for (const binDir of geminiPaths.geminiBinDirs) {
+    if (isPathInsideDir(normExe, binDir)) {
+      return true;
+    }
+  }
+
+  const base = path.basename(normExe).toLowerCase();
+  if (base.startsWith("agy") || base.startsWith("language_server")) {
+    for (const geminiDir of geminiPaths.geminiDirs) {
+      if (isPathInsideDir(normExe, geminiDir)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isAgyProcessByExeOrCmdline(
+  procRoot: string,
+  pid: number,
+  exe: string | null,
+  geminiPaths: ResolvedGeminiPaths,
+): boolean {
+  if (exe && isAgyExecutable(exe, geminiPaths)) {
+    return true;
+  }
+
+  // Secondary fallback on /proc/<pid>/cmdline argv[0] for wrappers or bind mounts
+  const argv0 = readProcCmdlineArgv0(procRoot, pid);
+  if (!argv0) {
+    return false;
+  }
+  if (path.isAbsolute(argv0)) {
+    if (isAgyExecutable(argv0, geminiPaths)) {
+      return true;
+    }
+    const realArgv0 = safeRealpath(argv0);
+    if (realArgv0 && isAgyExecutable(realArgv0, geminiPaths)) {
       return true;
     }
   }
@@ -276,23 +406,38 @@ function isAgyExecutable(exePath: string, homeDir: string): boolean {
 }
 
 /**
- * Dynamically detects server root directory from an extension host's `execPath` without
- * hardcoding any server folder name (e.g. `.antigravity-server`).
+ * Dynamically detects server root directories (both logical and canonical realpath) from an
+ * extension host's `execPath` without hardcoding any server folder name (e.g. `.antigravity-server`).
  * A valid IDE remote server installation contains `product.json` alongside `node` or one level up.
  */
-function detectServerRootFromExecPath(execPath: string): string | null {
-  const binDir = path.dirname(execPath);
-  const parentDir = path.dirname(binDir);
-  for (const candidate of [binDir, parentDir]) {
-    try {
-      if (fs.existsSync(path.join(candidate, "product.json"))) {
-        return path.resolve(candidate);
+function detectServerRootsFromExecPath(execPath: string): string[] {
+  const execCandidates = new Set<string>([path.resolve(execPath)]);
+  const realExec = safeRealpath(execPath);
+  if (realExec) {
+    execCandidates.add(realExec);
+  }
+
+  const roots = new Set<string>();
+  for (const candidateExec of execCandidates) {
+    const binDir = path.dirname(candidateExec);
+    const parentDir = path.dirname(binDir);
+    for (const dir of [binDir, parentDir]) {
+      try {
+        if (fs.existsSync(path.join(dir, "product.json"))) {
+          const resolvedDir = path.resolve(dir);
+          roots.add(resolvedDir);
+          const realDir = safeRealpath(resolvedDir);
+          if (realDir) {
+            roots.add(realDir);
+          }
+        }
+      } catch {
+        // Ignore permission errors
       }
-    } catch {
-      // Ignore permission errors
     }
   }
-  return null;
+
+  return [...roots];
 }
 
 /**
@@ -311,6 +456,7 @@ export function detectRunningAgyPids(options?: {
   }
   const procRoot = options?.procRoot ?? "/proc";
   const homeDir = options?.homeDir ?? os.homedir();
+  const geminiPaths = resolveGeminiPaths(homeDir);
 
   let entries: string[];
   try {
@@ -325,13 +471,9 @@ export function detectRunningAgyPids(options?: {
       continue;
     }
     const pid = Number(entry);
-    try {
-      const exe = stripDeletedSuffix(fs.readlinkSync(path.join(procRoot, entry, "exe")));
-      if (isAgyExecutable(exe, homeDir)) {
-        pids.push(pid);
-      }
-    } catch {
-      // Process exited or owned by another user
+    const exe = readProcExe(procRoot, pid);
+    if (isAgyProcessByExeOrCmdline(procRoot, pid, exe, geminiPaths)) {
+      pids.push(pid);
     }
   }
 
@@ -340,8 +482,9 @@ export function detectRunningAgyPids(options?: {
 }
 
 /**
- * Linux `/proc`-based process classifier with zero hardcoded server directory names
- * and automatic fallback to `"domain-fallback"` mode when `/proc` is unavailable.
+ * Linux `/proc`-based process classifier with zero hardcoded server directory names,
+ * symlink realpath resolution, anchor-bounded shell-ancestor checks, and automatic
+ * fallback to `"domain-fallback"` mode when `/proc` is unavailable.
  */
 export class ProcClassifier {
   private readonly procRoot: string;
@@ -393,8 +536,36 @@ export class ProcClassifier {
     return this.cachedCorePids;
   }
 
+  /**
+   * Returns diagnostic visibility into resolved `.gemini` paths, server roots, and tracked core PIDs.
+   */
+  getDiagnosticInfo(): ProcClassifierDiagnosticInfo {
+    const corePids = this.getCachedCorePids();
+    const geminiPaths = resolveGeminiPaths(this.homeDir);
+    const geminiDirSet = new Set<string>([
+      ...geminiPaths.geminiDirs,
+      ...geminiPaths.geminiBinDirs,
+    ]);
+
+    const trackedCorePids: TrackedCorePidInfo[] = [...corePids]
+      .sort((a, b) => a - b)
+      .map((pid) => ({
+        pid,
+        exe: this.procReadable ? readProcExe(this.procRoot, pid) : null,
+      }));
+
+    return {
+      mode: this.mode,
+      procReadable: this.procReadable,
+      geminiDirs: [...geminiDirSet],
+      serverRootDirs: [...this.knownServerRootDirs],
+      trackedCorePids,
+    };
+  }
+
   registerAnchor(anchor: CoreProcessAnchor): void {
     const resolved: CoreProcessAnchor = { ...anchor };
+    let procExe: string | null = null;
 
     if (this.procReadable) {
       if (resolved.ppid === undefined) {
@@ -403,21 +574,22 @@ export class ProcClassifier {
           resolved.ppid = stat.ppid;
         }
       }
-      if (resolved.execPath === undefined) {
-        try {
-          resolved.execPath = stripDeletedSuffix(
-            fs.readlinkSync(path.join(this.procRoot, String(anchor.pid), "exe")),
-          );
-        } catch {
-          // Ignore if unreadable
-        }
+      // Always inspect /proc/<pid>/exe when readable so canonical realpaths are discovered
+      // even when anchor.execPath was supplied through a symlinked path.
+      procExe = readProcExe(this.procRoot, anchor.pid);
+      if (resolved.execPath === undefined && procExe !== null) {
+        resolved.execPath = procExe;
       }
     }
 
     if (resolved.execPath) {
-      const serverRoot = detectServerRootFromExecPath(resolved.execPath);
-      if (serverRoot) {
-        this.knownServerRootDirs.add(serverRoot);
+      for (const root of detectServerRootsFromExecPath(resolved.execPath)) {
+        this.knownServerRootDirs.add(root);
+      }
+    }
+    if (procExe && procExe !== resolved.execPath) {
+      for (const root of detectServerRootsFromExecPath(procExe)) {
+        this.knownServerRootDirs.add(root);
       }
     }
 
@@ -447,22 +619,29 @@ export class ProcClassifier {
    * Refreshes the small set of core IDE / `agy` PIDs.
    */
   refreshCorePids(): void {
+    const anchorPids = new Set<number>();
     const nextPids = new Set<number>();
 
     for (const pid of this.extraCorePids) {
+      anchorPids.add(pid);
       nextPids.add(pid);
     }
 
     for (const anchor of this.anchors.values()) {
       if (anchor.pid > 0) {
+        anchorPids.add(anchor.pid);
         nextPids.add(anchor.pid);
       }
       if (anchor.ppid !== undefined && anchor.ppid > 1) {
+        anchorPids.add(anchor.ppid);
         nextPids.add(anchor.ppid);
       }
     }
 
     if (this.procReadable) {
+      // Refresh dynamically so symlinks created/updated after daemon boot are always picked up
+      const geminiPaths = resolveGeminiPaths(this.homeDir);
+
       let entries: string[] = [];
       try {
         entries = fs.readdirSync(this.procRoot);
@@ -478,20 +657,15 @@ export class ProcClassifier {
         if (nextPids.has(pid)) {
           continue;
         }
-        let exe: string;
-        try {
-          exe = stripDeletedSuffix(fs.readlinkSync(path.join(this.procRoot, entry, "exe")));
-        } catch {
-          continue;
-        }
 
-        if (isAgyExecutable(exe, this.homeDir)) {
+        const exe = readProcExe(this.procRoot, pid);
+        if (isAgyProcessByExeOrCmdline(this.procRoot, pid, exe, geminiPaths)) {
           nextPids.add(pid);
           continue;
         }
 
-        if (this.knownServerRootDirs.size > 0 && this.matchesKnownServerDir(exe)) {
-          if (!this.hasShellAncestor(pid)) {
+        if (exe && this.knownServerRootDirs.size > 0 && this.matchesKnownServerDir(exe)) {
+          if (!this.hasShellAncestor(pid, anchorPids)) {
             nextPids.add(pid);
           }
         }
@@ -588,9 +762,20 @@ export class ProcClassifier {
     return false;
   }
 
-  private hasShellAncestor(pid: number): boolean {
+  /**
+   * Walks up the parent chain of `pid` to check whether a shell (`bash`/`zsh`/`sh`/etc.) sits
+   * *between* `pid` and any registered IDE anchor (`anchor.pid`, `anchor.ppid`, `extraCorePids`).
+   *
+   * Stops immediately upon reaching an anchor PID so Remote-SSH trees like
+   * `sshd -> sh -> node (Remote Server) -> node (ExtHost) -> language_server` do NOT falsely
+   * match `sh` above the Remote Server.
+   */
+  private hasShellAncestor(pid: number, anchorPids: ReadonlySet<number>): boolean {
     let cur = pid;
-    for (let depth = 0; depth < 6; depth += 1) {
+    for (let depth = 0; depth < 12; depth += 1) {
+      if (anchorPids.has(cur)) {
+        return false;
+      }
       const stat = readProcStatPpidAndComm(this.procRoot, cur);
       if (!stat) {
         return false;
@@ -598,6 +783,9 @@ export class ProcClassifier {
       const comm = stat.comm.toLowerCase();
       if (SHELL_NAMES.has(comm)) {
         return true;
+      }
+      if (anchorPids.has(stat.ppid)) {
+        return false;
       }
       if (stat.ppid <= 1 || stat.ppid === cur) {
         return false;

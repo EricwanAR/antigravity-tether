@@ -1,0 +1,318 @@
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { inflateRawSync } from "node:zlib";
+import { buildAll, ROOT_DIR } from "./build.mjs";
+
+const DIST_DIR = join(ROOT_DIR, "dist");
+const MAX_VSIX_BYTES = 1024 * 1024; // 1 MB
+
+const VSIX_TARGETS = [
+  {
+    name: "local",
+    pkgDir: join(ROOT_DIR, "packages", "local"),
+    vsixPrefix: "antigravity-tether-local",
+    requiredWorker: "extension/dist/local-tunnel-worker.js",
+  },
+  {
+    name: "remote",
+    pkgDir: join(ROOT_DIR, "packages", "remote"),
+    vsixPrefix: "antigravity-tether-remote",
+    requiredWorker: "extension/dist/remote-proxy-worker.js",
+  },
+];
+
+function formatBytes(bytes) {
+  return `${(bytes / 1024).toFixed(2)} KiB (${bytes} B)`;
+}
+
+function getVsceBinary() {
+  const binName = process.platform === "win32" ? "vsce.cmd" : "vsce";
+  const localBin = join(ROOT_DIR, "node_modules", ".bin", binName);
+  if (!existsSync(localBin)) {
+    throw new Error(
+      `Local vsce binary not found at ${relative(ROOT_DIR, localBin)}. Run pnpm install first.`,
+    );
+  }
+  return localBin;
+}
+
+/**
+ * Pure Node.js ZIP Central Directory parser (zero external binary dependencies).
+ */
+function parseZipEntries(buffer) {
+  const EOCD_SIGNATURE = 0x06054b50;
+  const CD_SIGNATURE = 0x02014b50;
+  const LOCAL_SIGNATURE = 0x04034b50;
+
+  const minEocdOffset = Math.max(0, buffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buffer.length - 22; i >= minEocdOffset; i -= 1) {
+    if (buffer.readUInt32LE(i) === EOCD_SIGNATURE) {
+      eocdOffset = i;
+      break;
+    }
+  }
+
+  if (eocdOffset === -1) {
+    throw new Error("Invalid ZIP archive: End of Central Directory record not found");
+  }
+
+  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  const entries = [];
+  let offset = cdOffset;
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== CD_SIGNATURE) {
+      throw new Error(`Invalid ZIP Central Directory header at offset ${offset}`);
+    }
+
+    const compressionMethod = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const fileNameLength = buffer.readUInt16LE(offset + 28);
+    const extraFieldLength = buffer.readUInt16LE(offset + 30);
+    const fileCommentLength = buffer.readUInt16LE(offset + 32);
+    const localHeaderOffset = buffer.readUInt32LE(offset + 42);
+
+    const name = buffer
+      .subarray(offset + 46, offset + 46 + fileNameLength)
+      .toString("utf8");
+
+    entries.push({
+      name,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      readBuffer() {
+        if (
+          localHeaderOffset + 30 > buffer.length ||
+          buffer.readUInt32LE(localHeaderOffset) !== LOCAL_SIGNATURE
+        ) {
+          throw new Error(`Invalid ZIP Local File Header for ${name}`);
+        }
+        const localNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+        const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+        const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+        const raw = buffer.subarray(dataStart, dataStart + compressedSize);
+
+        if (compressionMethod === 0) {
+          return raw;
+        }
+        if (compressionMethod === 8) {
+          return inflateRawSync(raw);
+        }
+        throw new Error(
+          `Unsupported ZIP compression method ${compressionMethod} for ${name}`,
+        );
+      },
+    });
+
+    offset += 46 + fileNameLength + extraFieldLength + fileCommentLength;
+  }
+
+  return entries;
+}
+
+function validateVsix(vsixPath, requiredWorker) {
+  const relPath = relative(ROOT_DIR, vsixPath);
+  const archive = readFileSync(vsixPath);
+  const entries = parseZipEntries(archive);
+  const byName = new Map(entries.map((entry) => [entry.name, entry]));
+
+  console.log(`\n[verify] ${relPath} — ${formatBytes(archive.length)} (${entries.length} entries):`);
+  for (const entry of entries) {
+    console.log(
+      `  - ${entry.name} (${formatBytes(entry.uncompressedSize)}, compressed ${entry.compressedSize} B)`,
+    );
+  }
+
+  const errors = [];
+
+  // 1. extension/LICENSE (or vsce-normalized extension/LICENSE.txt) exists and contains EricwanAR
+  const licenseEntry =
+    byName.get("extension/LICENSE") ?? byName.get("extension/LICENSE.txt");
+  if (!licenseEntry) {
+    errors.push("Missing required file: extension/LICENSE (or extension/LICENSE.txt)");
+  } else {
+    const licenseText = licenseEntry.readBuffer().toString("utf8");
+    if (!licenseText.includes("EricwanAR")) {
+      errors.push(`${licenseEntry.name} does not contain 'EricwanAR'`);
+    }
+  }
+
+  // 2. extension/package.json exists
+  if (!byName.has("extension/package.json")) {
+    errors.push("Missing required file: extension/package.json");
+  }
+
+  // 3. Required compiled bundles exist
+  for (const requiredFile of [
+    "extension/dist/extension.js",
+    "extension/dist/panel.js",
+    requiredWorker,
+  ]) {
+    if (!byName.has(requiredFile)) {
+      errors.push(`Missing required bundle: ${requiredFile}`);
+    }
+  }
+
+  // 4. Zero extension/node_modules/ entries
+  const nodeModulesEntries = entries
+    .map((e) => e.name)
+    .filter(
+      (name) =>
+        name.startsWith("extension/node_modules/") ||
+        name.includes("/node_modules/"),
+    );
+  if (nodeModulesEntries.length > 0) {
+    errors.push(
+      `Unexpected node_modules entries in VSIX (${nodeModulesEntries.length}): ${nodeModulesEntries.slice(0, 5).join(", ")}`,
+    );
+  }
+
+  // 5. Zero .node / native binaries
+  const nativeEntries = entries
+    .map((e) => e.name)
+    .filter((name) => name.toLowerCase().endsWith(".node"));
+  if (nativeEntries.length > 0) {
+    errors.push(`Native .node binary found in VSIX: ${nativeEntries.join(", ")}`);
+  }
+
+  // 6. Archive size < 1 MB
+  if (archive.length >= MAX_VSIX_BYTES) {
+    errors.push(
+      `VSIX archive exceeds 1 MB limit: ${formatBytes(archive.length)} >= ${formatBytes(MAX_VSIX_BYTES)}`,
+    );
+  }
+
+  if (errors.length > 0) {
+    throw new Error(
+      `VSIX structural validation failed for ${relPath}:\n  - ${errors.join("\n  - ")}`,
+    );
+  }
+
+  console.log(`[verify] PASS: ${relPath}`);
+}
+
+function packageOne(target, vsceBin) {
+  const pkgJsonPath = join(target.pkgDir, "package.json");
+  if (!existsSync(pkgJsonPath)) {
+    throw new Error(`Missing package.json at ${relative(ROOT_DIR, pkgJsonPath)}`);
+  }
+
+  const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+  const version = pkgJson.version;
+  if (!version || typeof version !== "string") {
+    throw new Error(`Invalid or missing version in ${relative(ROOT_DIR, pkgJsonPath)}`);
+  }
+
+  const outputPath = join(DIST_DIR, `${target.vsixPrefix}-${version}.vsix`);
+  const rootLicensePath = join(ROOT_DIR, "LICENSE");
+  const rootReadmePath = join(ROOT_DIR, "README.md");
+  const pkgLicensePath = join(target.pkgDir, "LICENSE");
+  const pkgReadmePath = join(target.pkgDir, "README.md");
+
+  const tempFiles = [];
+
+  try {
+    if (!existsSync(pkgLicensePath)) {
+      if (!existsSync(rootLicensePath)) {
+        throw new Error("Root LICENSE file is missing");
+      }
+      copyFileSync(rootLicensePath, pkgLicensePath);
+      tempFiles.push(pkgLicensePath);
+    }
+
+    if (!existsSync(pkgReadmePath)) {
+      if (existsSync(rootReadmePath)) {
+        copyFileSync(rootReadmePath, pkgReadmePath);
+      } else {
+        writeFileSync(
+          pkgReadmePath,
+          `# ${pkgJson.displayName ?? target.vsixPrefix}\n\n${pkgJson.description ?? "Antigravity Tether extension."}\n`,
+          "utf8",
+        );
+      }
+      tempFiles.push(pkgReadmePath);
+    }
+
+    console.log(
+      `\n[package] Packaging packages/${target.name} -> ${relative(ROOT_DIR, outputPath)}`,
+    );
+
+    const res = spawnSync(
+      vsceBin,
+      [
+        "package",
+        "--no-dependencies",
+        "--allow-star-activation",
+        "--out",
+        outputPath,
+      ],
+      {
+        cwd: target.pkgDir,
+        stdio: ["ignore", "inherit", "inherit"],
+        env: {
+          ...process.env,
+          CI: "true",
+          VSCE_NO_COLOR: "1",
+        },
+        shell: process.platform === "win32",
+      },
+    );
+
+    if (res.error) {
+      throw res.error;
+    }
+    if (res.status !== 0) {
+      throw new Error(`vsce package exited with code ${res.status} for packages/${target.name}`);
+    }
+  } finally {
+    for (const tempPath of tempFiles) {
+      rmSync(tempPath, { force: true });
+    }
+  }
+
+  validateVsix(outputPath, target.requiredWorker);
+  return outputPath;
+}
+
+export async function packageAll() {
+  await buildAll({ sourcemap: false });
+
+  mkdirSync(DIST_DIR, { recursive: true });
+  const vsceBin = getVsceBinary();
+  const outputs = [];
+
+  for (const target of VSIX_TARGETS) {
+    outputs.push(packageOne(target, vsceBin));
+  }
+
+  console.log("\n[package] Successfully packaged and validated:");
+  for (const out of outputs) {
+    console.log(`  - ${relative(ROOT_DIR, out)}`);
+  }
+  return outputs;
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
+  packageAll().catch((err) => {
+    console.error("[package] Failed:", err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

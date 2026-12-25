@@ -1,0 +1,72 @@
+{
+  "name": "antigravity-tether-local",
+  "displayName": "Antigravity Tether (Local)",
+  "description": "%description%",
+  "publisher": "ericwanar",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "EricwanAR",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EricwanAR/antigravity-tether"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "antigravityTether.configureLocalProxy",
+        "title": "%command.configureLocalProxy.title%",
+        "category": "Antigravity Tether"
+      },
+      {
+        "command": "antigravityTether.localStatus",
+        "title": "%command.localStatus.title%",
+        "category": "Antigravity Tether"
+      }
+    ],
+    "configuration": {
+      "title": "%config.title%",
+      "properties": {
+        "antigravityTether.localProxyHost": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "scope": "application",
+          "description": "%config.localProxyHost.description%"
+        },
+        "antigravityTether.localProxyPort": {
+          "type": "number",
+          "default": 7890,
+          "minimum": 1,
+          "maximum": 65535,
+          "scope": "application",
+          "description": "%config.localProxyPort.description%"
+        },
+        "antigravityTether.localProxyType": {
+          "type": "string",
+          "enum": [
+            "http",
+            "socks5"
+          ],
+          "default": "http",
+          "scope": "application",
+          "description": "%config.localProxyType.description%"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "description": "Antigravity Tether 远端进程感知 HTTP 代理守护进程与反向隧道服务端。",
+  "cmd.openPanel": "打开状态与控制面板",
+  "cmd.toggleProxyAgentTerminal": "切换 Agent / 集成终端代理",
+  "cmd.runDiagnostics": "运行完整诊断",
+  "cmd.reconnect": "重连隧道",
+  "cmd.disableAndCleanup": "停用并清理",
+  "config.remoteProxyPort": "远端主机回环 HTTP 代理监听端口（默认：17890）。",
+  "config.tunnelPort": "远端主机反向二进制隧道固定监听端口（默认：17891）。",
+  "config.proxyAgentTerminal": "是否将集成终端 / Agent 终端流量也通过反向代理隧道转发（默认关闭保持服务器直连，支持免重启热切换）。",
+  "config.remoteIdleTimeoutMinutes": "当所有 IDE 窗口断开且无活跃隧道时，后台远端守护进程自动退出的空闲分钟数（默认：15 分钟）。",
+  "config.bootQueueTimeoutMs": "隧道尚未就绪时，Boot Hold Queue 在内存中挂起等待 IDE / Agy 代理连接的最大毫秒数（默认：12000 毫秒）。",
+  "config.autoConfigureHttpProxy": "自动配置 Antigravity IDE 的 Remote Machine 级 http.proxy 与 http.noProxy 设置。",
+  "config.directDomains": "始终绕过反向隧道、由远端主机直接访问的域名或 CIDR 规则列表。",
+  "config.proxyDomains": "当 Linux /proc 进程识别不可用并回退到域名模式时，走反向隧道代理的域名规则列表。"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@antigravity-tether/shared",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "author": "EricwanAR",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "antigravity-tether",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "EricwanAR",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --if-present run typecheck && tsc --noEmit",
+    "lint": "eslint .",
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/package-vsix.mjs",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@antigravity-tether/shared": "workspace:*",
+    "@eslint/js": "^9.24.0",
+    "@types/node": "^22.14.0",
+    "@types/vscode": "^1.96.0",
+    "@vscode/vsce": "^3.4.0",
+    "esbuild": "^0.25.2",
+    "eslint": "^9.24.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.29.0"
+  }
+}

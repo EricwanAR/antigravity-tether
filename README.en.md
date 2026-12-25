@@ -8,9 +8,9 @@
 
 ## Core Guarantees & Architecture
 
-- **100% Pure TypeScript / Node.js — Zero Native Binaries**
+- **100% Pure TypeScript / Node.js — Zero Native Binaries, Zero External Runtime Dependencies**
   - No `mgraftcp`, no `libdnsredir.so`, and no Go/C++ prebuilt binaries—eliminating cross-architecture (x86_64 / arm64) and glibc compatibility issues.
-  - Built on Node.js standard modules (`node:http`, `net.BlockList`, etc.) plus a bundled pure-JS `socks` client, compiled into self-contained CJS bundles with zero `node_modules/` inside the `.vsix` archives.
+  - Built on Node.js standard modules (`node:http`, `net.BlockList`, etc.) plus a bundled pure-JS `socks` client, compiled into self-contained CJS bundles with zero `node_modules/` inside the `.vsix` archives and an auto-generated `THIRD_PARTY_NOTICES.txt` bundled in the Local VSIX.
   - Achieves **~100 MB/s** throughput over VS Code's `asExternalUri` single-TCP binary multiplexer (`ATTH` 16-byte framing, 512 KiB per-stream flow-control window, true `FIN` half-close, 25s/15s main-tunnel heartbeat).
   - Data plane runs in isolated Node.js child workers, keeping Extension Host event-loop impact **< 0.2 ms**.
 - **Never Modifies `~/.ssh/config`**
@@ -74,10 +74,10 @@ Download both artifacts from Releases:
 
 ```bash
 # 1. Install the local extension on your local machine
-antigravity --install-extension ./antigravity-tether-local-0.2.0.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.1.vsix
 
 # 2. Install the remote extension on your SSH host (or from a connected remote terminal)
-antigravity --install-extension ./antigravity-tether-remote-0.2.0.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.1.vsix
 ```
 
 #### Via Extensions UI

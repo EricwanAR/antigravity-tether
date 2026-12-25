@@ -131,6 +131,7 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pendingPing: PendingPing | null = null;
+  private closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private pingSeq = 0;
   private rttMs: number | null = null;
 
@@ -392,6 +393,9 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
   /**
    * Gracefully closes the session and underlying transport.
+   * Sends FIN on the underlying socket and guarantees bounded teardown even if
+   * the socket has `allowHalfOpen: true` or the peer never sends FIN back.
+   * For immediate forced termination during daemon shutdown, prefer `destroy()`.
    */
   close(): void {
     if (this.closed) {
@@ -399,19 +403,49 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
     }
     this.teardown(new Error("Session closed"));
     if (!this.socket.destroyed) {
+      if (this.socket.listenerCount("error") === 0) {
+        this.socket.on("error", () => {});
+      }
+      const forceDestroy = (): void => {
+        if (this.closeGraceTimer !== null) {
+          clearTimeout(this.closeGraceTimer);
+          this.closeGraceTimer = null;
+        }
+        if (!this.socket.destroyed) {
+          this.socket.destroy();
+        }
+      };
+      this.socket.once("end", forceDestroy);
+      this.socket.once("close", () => {
+        if (this.closeGraceTimer !== null) {
+          clearTimeout(this.closeGraceTimer);
+          this.closeGraceTimer = null;
+        }
+      });
+      this.closeGraceTimer = setTimeout(forceDestroy, 500);
+      this.closeGraceTimer.unref?.();
+      this.socket.resume();
       this.socket.end();
     }
   }
 
   /**
-   * Immediately destroys the session, all open streams, and underlying transport.
+   * Immediately tears down the session, all open/pending streams, and forcefully
+   * destroys the underlying transport socket (safe to call even after `close()`
+   * to cancel any half-open FIN wait during shutdown).
    */
   destroy(err?: Error): void {
-    if (this.closed) {
-      return;
+    if (this.closeGraceTimer !== null) {
+      clearTimeout(this.closeGraceTimer);
+      this.closeGraceTimer = null;
     }
-    this.teardown(err ?? new Error("Session destroyed"));
+    if (!this.closed) {
+      this.teardown(err ?? new Error("Session destroyed"));
+    }
     if (!this.socket.destroyed) {
+      if (this.socket.listenerCount("error") === 0) {
+        this.socket.on("error", () => {});
+      }
       this.socket.destroy();
     }
   }

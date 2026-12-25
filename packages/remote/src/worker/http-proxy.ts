@@ -4,6 +4,7 @@ import type { Duplex } from "node:stream";
 import {
   DEFAULT_NO_PROXY,
   matchesAnyPattern,
+  MAX_HTTP_HEADER_BYTES,
   MuxOpenError,
   shouldBypassProxy,
   type ClassifierMode,
@@ -13,8 +14,9 @@ import {
 } from "@antigravity-tether/shared";
 import type { DetailedClassificationResult, TrafficClass } from "./proc-classifier.ts";
 
-export const DEFAULT_MAX_HTTP_HEADER_BYTES = 64 * 1024; // 64 KiB
+export const DEFAULT_MAX_HTTP_HEADER_BYTES = MAX_HTTP_HEADER_BYTES;
 export const DEFAULT_HEADER_TIMEOUT_MS = 30_000;
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 export const DEFAULT_DIRECT_CONNECT_TIMEOUT_MS = 15_000;
 const ERROR_SOCKET_CLOSE_GRACE_MS = 2_000;
 
@@ -53,6 +55,7 @@ export interface PreclassifiedSocketInfo {
   trafficClass: TrafficClass | null;
   detailed: DetailedClassificationResult | null;
   classifierMode: ClassifierMode;
+  cooldownUnverified?: boolean;
 }
 
 export interface HttpProxyServerContext {
@@ -69,6 +72,7 @@ export interface HttpProxyServerContext {
   onBytesDown: (bucket: TrafficBucketKey, bytes: number) => void;
   maxHeaderBytes?: number;
   headerTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
   directConnectTimeoutMs?: number;
 }
 
@@ -86,6 +90,9 @@ interface SocketMetadata {
   classification: PreclassifiedSocketInfo;
   activeRequests: number;
   upgradedToConnect: boolean;
+  headerTimer: ReturnType<typeof setTimeout> | null;
+  keepAliveTimer: ReturnType<typeof setTimeout> | null;
+  onKeepAliveData: (() => void) | null;
 }
 
 const STANDARD_HOP_BY_HOP_HEADERS = new Set<string>([
@@ -481,6 +488,7 @@ interface ParsedPlainHttpTarget {
   port: number;
   originPath: string;
   absoluteUri: string;
+  isAbsoluteForm: boolean;
 }
 
 function parsePlainHttpTarget(req: IncomingMessage): ParsedPlainHttpTarget | null {
@@ -518,6 +526,7 @@ function parsePlainHttpTarget(req: IncomingMessage): ParsedPlainHttpTarget | nul
       port,
       originPath,
       absoluteUri: rawUrl,
+      isAbsoluteForm: true,
     };
   }
 
@@ -536,6 +545,7 @@ function parsePlainHttpTarget(req: IncomingMessage): ParsedPlainHttpTarget | nul
     port: authority.port,
     originPath,
     absoluteUri: `http://${hostFormatted}${originPath}`,
+    isAbsoluteForm: false,
   };
 }
 
@@ -555,6 +565,7 @@ function parsePlainHttpTarget(req: IncomingMessage): ParsedPlainHttpTarget | nul
 export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBridge {
   const maxHeaderBytes = ctx.maxHeaderBytes ?? DEFAULT_MAX_HTTP_HEADER_BYTES;
   const headerTimeoutMs = ctx.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS;
+  const keepAliveTimeoutMs = ctx.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
   const directTimeoutMs = ctx.directConnectTimeoutMs ?? DEFAULT_DIRECT_CONNECT_TIMEOUT_MS;
 
   const socketMetaMap = new WeakMap<net.Socket, SocketMetadata>();
@@ -562,35 +573,157 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
 
   const httpServer = http.createServer({
     maxHeaderSize: maxHeaderBytes,
-    keepAliveTimeout: 5_000,
+    keepAliveTimeout: keepAliveTimeoutMs,
     headersTimeout: headerTimeoutMs,
     requestTimeout: 0, // Never time out long-lived SSE / gRPC / streaming responses
   });
   // H4: Keep writable half open when client sends request + immediate TCP FIN
   (httpServer as http.Server & { httpAllowHalfOpen?: boolean }).httpAllowHalfOpen = true;
 
-  const getOrClassifySocket = (socket: net.Socket): PreclassifiedSocketInfo => {
-    const currentMode = ctx.getClassifierMode();
-    const existing = socketMetaMap.get(socket);
-    if (existing && existing.classification.classifierMode === currentMode) {
-      return existing.classification;
+  // H2: Explicit per-socket header-read & Keep-Alive idle timers because an unbound
+  // `http.createServer()` fed via `emit("connection", socket)` does not run Node's
+  // internal `connectionsCheckingInterval` headersTimeout check.
+  const clearSocketTimers = (socket: net.Socket, meta: SocketMetadata | undefined): void => {
+    if (!meta) {
+      return;
     }
+    if (meta.headerTimer !== null) {
+      clearTimeout(meta.headerTimer);
+      meta.headerTimer = null;
+    }
+    if (meta.keepAliveTimer !== null) {
+      clearTimeout(meta.keepAliveTimer);
+      meta.keepAliveTimer = null;
+    }
+    if (meta.onKeepAliveData !== null) {
+      socket.off("data", meta.onKeepAliveData);
+      meta.onKeepAliveData = null;
+    }
+  };
 
-    // Re-evaluate if routingMode/classifierMode hot-switched on an existing Keep-Alive socket!
-    const debugEnabled = Boolean(ctx.isDebugRouteLogEnabled?.() && ctx.onRouteDecision);
-    let updated: PreclassifiedSocketInfo;
+  const armHeaderTimer = (socket: net.Socket, meta: SocketMetadata): void => {
+    if (
+      headerTimeoutMs <= 0 ||
+      meta.upgradedToConnect ||
+      meta.activeRequests > 0 ||
+      socket.destroyed ||
+      meta.headerTimer !== null
+    ) {
+      return;
+    }
+    meta.headerTimer = setTimeout(() => {
+      meta.headerTimer = null;
+      if (meta.upgradedToConnect || meta.activeRequests > 0 || socket.destroyed) {
+        return;
+      }
+      if (socket.writable && !socket.writableEnded) {
+        const forceDestroy = setTimeout(() => {
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+        }, 100);
+        forceDestroy.unref?.();
+        socket.once("close", () => clearTimeout(forceDestroy));
+        socket.end(
+          "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+          () => {
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          },
+        );
+      } else {
+        socket.destroy();
+      }
+    }, headerTimeoutMs);
+    meta.headerTimer.unref?.();
+  };
+
+  const armKeepAliveTimers = (socket: net.Socket, meta: SocketMetadata): void => {
+    clearSocketTimers(socket, meta);
+    if (
+      meta.upgradedToConnect ||
+      meta.activeRequests > 0 ||
+      socket.destroyed ||
+      socket.readableEnded ||
+      socket.writableEnded
+    ) {
+      return;
+    }
+    if (keepAliveTimeoutMs > 0) {
+      meta.keepAliveTimer = setTimeout(() => {
+        meta.keepAliveTimer = null;
+        if (meta.onKeepAliveData !== null) {
+          socket.off("data", meta.onKeepAliveData);
+          meta.onKeepAliveData = null;
+        }
+        if (!meta.upgradedToConnect && meta.activeRequests === 0 && !socket.destroyed) {
+          socket.destroy();
+        }
+      }, keepAliveTimeoutMs);
+      meta.keepAliveTimer.unref?.();
+    }
+    if (headerTimeoutMs > 0) {
+      const onFirstByte = (): void => {
+        if (meta.onKeepAliveData === onFirstByte) {
+          meta.onKeepAliveData = null;
+        }
+        if (meta.keepAliveTimer !== null) {
+          clearTimeout(meta.keepAliveTimer);
+          meta.keepAliveTimer = null;
+        }
+        armHeaderTimer(socket, meta);
+      };
+      meta.onKeepAliveData = onFirstByte;
+      socket.once("data", onFirstByte);
+    }
+  };
+
+  const classifySocketNow = (
+    socket: net.Socket,
+    currentMode: ClassifierMode,
+  ): PreclassifiedSocketInfo => {
     if (currentMode === "domain-manual") {
-      updated = {
+      const debugEnabled = Boolean(ctx.isDebugRouteLogEnabled?.() && ctx.onRouteDecision);
+      return {
         trafficClass: null,
         detailed: debugEnabled ? { trafficClass: null, reason: "domain-manual" } : null,
         classifierMode: currentMode,
+        cooldownUnverified: false,
       };
-    } else {
-      const detailed =
-        debugEnabled && ctx.classifyDetailed ? ctx.classifyDetailed(socket) : null;
-      const trafficClass = detailed ? detailed.trafficClass : ctx.classify(socket);
-      updated = { trafficClass, detailed, classifierMode: currentMode };
     }
+    if (ctx.classifyDetailed) {
+      const detailed = ctx.classifyDetailed(socket);
+      return {
+        trafficClass: detailed.trafficClass,
+        detailed,
+        classifierMode: currentMode,
+        cooldownUnverified: Boolean(detailed.cooldownUnverified),
+      };
+    }
+    const trafficClass = ctx.classify(socket);
+    return {
+      trafficClass,
+      detailed: null,
+      classifierMode: currentMode,
+      cooldownUnverified: false,
+    };
+  };
+
+  const getOrClassifySocket = (socket: net.Socket): PreclassifiedSocketInfo => {
+    const currentMode = ctx.getClassifierMode();
+    const existing = socketMetaMap.get(socket);
+    // M6: Re-evaluate if routingMode/classifierMode hot-switched OR if the initial classification
+    // was skipped due to miss-refresh cooldown (`cooldownUnverified === true`).
+    if (
+      existing &&
+      existing.classification.classifierMode === currentMode &&
+      !existing.classification.cooldownUnverified
+    ) {
+      return existing.classification;
+    }
+
+    const updated = classifySocketNow(socket, currentMode);
     if (existing) {
       existing.classification = updated;
     }
@@ -636,8 +769,10 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
     throw new TunnelUnavailableError("Reverse tunnel unavailable during failover", 503);
   };
 
-  // M8 / H6: Handle llhttp parser errors (431 oversize header, 408 timeout, 400 malformed, premature EOF)
+  // M8 / H6 / H2: Handle llhttp parser errors (431 oversize header, 408 timeout, 400 malformed, premature EOF)
   httpServer.on("clientError", (err: NodeJS.ErrnoException, socket: Duplex) => {
+    const netSock = socket as net.Socket;
+    clearSocketTimers(netSock, socketMetaMap.get(netSock));
     if (socket.destroyed) {
       return;
     }
@@ -670,6 +805,7 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
     const meta = socketMetaMap.get(netSock);
     if (meta) {
       meta.upgradedToConnect = true;
+      clearSocketTimers(netSock, meta);
     }
 
     // Pause immediately while routing / awaiting Boot Hold Queue / dialing upstream
@@ -768,6 +904,7 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
     const meta = socketMetaMap.get(clientSocket);
     if (meta) {
       meta.activeRequests += 1;
+      clearSocketTimers(clientSocket, meta);
     }
 
     let requestFinished = false;
@@ -778,15 +915,16 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
       requestFinished = true;
       if (meta) {
         meta.activeRequests = Math.max(0, meta.activeRequests - 1);
-        // H4: Once all active responses finish on a half-closed socket, close our write half cleanly
-        if (
-          meta.activeRequests === 0 &&
-          !meta.upgradedToConnect &&
-          clientSocket.readableEnded &&
-          !clientSocket.destroyed &&
-          !clientSocket.writableEnded
-        ) {
-          clientSocket.end();
+        if (meta.activeRequests === 0 && !meta.upgradedToConnect && !clientSocket.destroyed) {
+          // H4: Once all active responses finish on a half-closed socket, close our write half cleanly
+          if (clientSocket.readableEnded) {
+            if (!clientSocket.writableEnded) {
+              clientSocket.end();
+            }
+          } else if (!clientSocket.writableEnded) {
+            // H2: Keep-Alive socket returned to idle — enforce keepAliveTimeout & arm header timeout on next request bytes
+            armKeepAliveTimers(clientSocket, meta);
+          }
         }
       }
     };
@@ -831,9 +969,17 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
       });
     }
 
+    // M5: For absolute-form plaintext HTTP requests (`GET http://target[:port]/path`),
+    // unconditionally rebuild `Host` from the parsed target URI so stale/mismatched `Host`
+    // headers are never forwarded. Keep `origin-form` using its original `Host` header.
     const forwardedHeaders = stripHopByHopHeaders(req.headers);
-    const hasHost = Object.keys(forwardedHeaders).some((k) => k.toLowerCase() === "host");
-    if (!hasHost) {
+    const existingHostKey = Object.keys(forwardedHeaders).find((k) => k.toLowerCase() === "host");
+    if (target.isAbsoluteForm) {
+      if (existingHostKey && existingHostKey !== "host") {
+        delete forwardedHeaders[existingHostKey];
+      }
+      forwardedHeaders["host"] = formatHostHeader(target.host, target.port, 80);
+    } else if (!existingHostKey) {
       forwardedHeaders["host"] = formatHostHeader(target.host, target.port, 80);
     }
 
@@ -1040,23 +1186,28 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
     socket.setNoDelay(true);
     socket.allowHalfOpen = true;
     activeSockets.add(socket);
-    socket.once("close", () => {
-      activeSockets.delete(socket);
-    });
 
     // Boundary 1: Synchronously classify via /proc BEFORE handing socket to llhttp!
-    const debugEnabled = Boolean(ctx.isDebugRouteLogEnabled?.() && ctx.onRouteDecision);
     const classifierMode = ctx.getClassifierMode();
-    const detailed =
-      debugEnabled && ctx.classifyDetailed ? ctx.classifyDetailed(socket) : null;
-    const trafficClass = detailed ? detailed.trafficClass : ctx.classify(socket);
+    const classification = classifySocketNow(socket, classifierMode);
 
     const meta: SocketMetadata = {
-      classification: { trafficClass, detailed, classifierMode },
+      classification,
       activeRequests: 0,
       upgradedToConnect: false,
+      headerTimer: null,
+      keepAliveTimer: null,
+      onKeepAliveData: null,
     };
     socketMetaMap.set(socket, meta);
+
+    socket.once("close", () => {
+      clearSocketTimers(socket, meta);
+      activeSockets.delete(socket);
+    });
+    socket.once("error", () => {
+      clearSocketTimers(socket, meta);
+    });
 
     // H6: Ensure premature EOF or idle Keep-Alive EOF closes half-open sockets cleanly
     socket.on("end", () => {
@@ -1070,6 +1221,9 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
       }
     });
 
+    // H2: Arm explicit per-socket header-read timeout BEFORE emitting connection to llhttp
+    armHeaderTimer(socket, meta);
+
     httpServer.emit("connection", socket);
 
     if (options?.resumeAfterEmit) {
@@ -1082,6 +1236,7 @@ export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBri
     for (const sock of activeSockets) {
       const meta = socketMetaMap.get(sock);
       if (!meta || (!meta.upgradedToConnect && meta.activeRequests === 0)) {
+        clearSocketTimers(sock, meta);
         if (!sock.destroyed) {
           sock.destroy();
         }

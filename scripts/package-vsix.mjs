@@ -11,6 +11,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inflateRawSync } from "node:zlib";
 import { buildAll, ROOT_DIR } from "./build.mjs";
+import { renderThirdPartyNotices } from "./third-party-notices.mjs";
 
 const DIST_DIR = join(ROOT_DIR, "dist");
 const MAX_VSIX_BYTES = 1024 * 1024; // 1 MB
@@ -125,7 +126,13 @@ function parseZipEntries(buffer) {
   return entries;
 }
 
-function validateVsix(vsixPath, pkgDir, requiredWorker) {
+function validateVsix(
+  vsixPath,
+  pkgDir,
+  requiredWorker,
+  thirdPartyPackages,
+  expectedNoticesText,
+) {
   const relPath = relative(ROOT_DIR, vsixPath);
   const archive = readFileSync(vsixPath);
   const entries = parseZipEntries(archive);
@@ -257,6 +264,39 @@ function validateVsix(vsixPath, pkgDir, requiredWorker) {
     );
   }
 
+  // 7. Third-party notices present and byte-exact when third-party packages are bundled
+  if (thirdPartyPackages.length > 0) {
+    const noticesEntry = byName.get("extension/THIRD_PARTY_NOTICES.txt");
+    if (!noticesEntry) {
+      errors.push("Missing required file: extension/THIRD_PARTY_NOTICES.txt");
+    } else {
+      const inflatedNotices = noticesEntry.readBuffer();
+      const expectedBuf = Buffer.from(expectedNoticesText, "utf8");
+      if (
+        inflatedNotices.length !== noticesEntry.uncompressedSize ||
+        inflatedNotices.length === 0
+      ) {
+        errors.push(
+          `extension/THIRD_PARTY_NOTICES.txt inflated size mismatch: got ${inflatedNotices.length} B, expected ${noticesEntry.uncompressedSize} B`,
+        );
+      } else if (!inflatedNotices.equals(expectedBuf)) {
+        errors.push(
+          `extension/THIRD_PARTY_NOTICES.txt bytes do not match generated notices (VSIX ${inflatedNotices.length} B vs expected ${expectedBuf.length} B)`,
+        );
+      } else {
+        const text = inflatedNotices.toString("utf8");
+        for (const pkg of thirdPartyPackages) {
+          const id = `${pkg.name}@${pkg.version}`;
+          if (!text.includes(id)) {
+            errors.push(
+              `extension/THIRD_PARTY_NOTICES.txt is missing bundled package notice for ${id}`,
+            );
+          }
+        }
+      }
+    }
+  }
+
   if (errors.length > 0) {
     throw new Error(
       `VSIX structural validation failed for ${relPath}:\n  - ${errors.join("\n  - ")}`,
@@ -266,7 +306,7 @@ function validateVsix(vsixPath, pkgDir, requiredWorker) {
   console.log(`[verify] PASS: ${relPath}`);
 }
 
-function packageOne(target, vsceBin) {
+function packageOne(target, vsceBin, thirdPartyPackages) {
   const pkgJsonPath = join(target.pkgDir, "package.json");
   if (!existsSync(pkgJsonPath)) {
     throw new Error(`Missing package.json at ${relative(ROOT_DIR, pkgJsonPath)}`);
@@ -283,6 +323,11 @@ function packageOne(target, vsceBin) {
   const rootReadmePath = join(ROOT_DIR, "README.md");
   const pkgLicensePath = join(target.pkgDir, "LICENSE");
   const pkgReadmePath = join(target.pkgDir, "README.md");
+  const pkgNoticesPath = join(target.pkgDir, "THIRD_PARTY_NOTICES.txt");
+  const expectedNoticesText =
+    thirdPartyPackages.length > 0
+      ? renderThirdPartyNotices(thirdPartyPackages)
+      : "";
 
   const tempFiles = [];
 
@@ -306,6 +351,11 @@ function packageOne(target, vsceBin) {
         );
       }
       tempFiles.push(pkgReadmePath);
+    }
+
+    if (thirdPartyPackages.length > 0 && !existsSync(pkgNoticesPath)) {
+      writeFileSync(pkgNoticesPath, expectedNoticesText, "utf8");
+      tempFiles.push(pkgNoticesPath);
     }
 
     console.log(
@@ -345,19 +395,26 @@ function packageOne(target, vsceBin) {
     }
   }
 
-  validateVsix(outputPath, target.pkgDir, target.requiredWorker);
+  validateVsix(
+    outputPath,
+    target.pkgDir,
+    target.requiredWorker,
+    thirdPartyPackages,
+    expectedNoticesText,
+  );
   return outputPath;
 }
 
 export async function packageAll() {
-  await buildAll({ sourcemap: false });
+  const { thirdPartyByPackage } = await buildAll({ sourcemap: false });
 
   mkdirSync(DIST_DIR, { recursive: true });
   const vsceBin = getVsceBinary();
   const outputs = [];
 
   for (const target of VSIX_TARGETS) {
-    outputs.push(packageOne(target, vsceBin));
+    const thirdPartyPackages = thirdPartyByPackage[target.name] ?? [];
+    outputs.push(packageOne(target, vsceBin, thirdPartyPackages));
   }
 
   console.log("\n[package] Successfully packaged and validated:");

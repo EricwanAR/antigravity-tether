@@ -95,6 +95,8 @@ export const DEFAULT_CONFIG = Object.freeze({
 export const TUNNEL_PORT_LABEL = "Antigravity Tether Tunnel" as const;
 export const MIN_ANTIGRAVITY_IDE_VERSION = "2.6.0" as const;
 export const PROTOCOL_VERSION = 1 as const;
+/** Canonical maximum HTTP header size (64 KiB) shared by remote and local proxy parsers. */
+export const MAX_HTTP_HEADER_BYTES = 64 * 1024;
 
 // Timing defaults (main tunnel heartbeat only — never set per-stream idle timeouts)
 export const DEFAULT_PING_INTERVAL_MS = 25_000 as const;

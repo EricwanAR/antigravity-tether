@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
+import { collectThirdPartyPackages } from "./third-party-notices.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = resolve(__dirname, "..");
@@ -123,6 +124,7 @@ function assertNoVscodeImport(metafile, label) {
 
 export async function buildAll({ sourcemap = false } = {}) {
   const results = [];
+  const thirdPartyByPackage = {};
 
   for (const pkg of PACKAGES) {
     rmSync(pkg.distDir, { recursive: true, force: true });
@@ -130,6 +132,7 @@ export async function buildAll({ sourcemap = false } = {}) {
 
     console.log(`\n[build] Building packages/${pkg.name}...`);
     let pkgTotalBytes = 0;
+    const pkgThirdParty = new Map();
 
     for (const entry of pkg.entries) {
       const absEntry = join(pkg.dir, entry.entryPoint);
@@ -158,6 +161,7 @@ export async function buildAll({ sourcemap = false } = {}) {
       if (!entry.allowVscode) {
         assertNoVscodeImport(result.metafile, relLabel);
       }
+      collectThirdPartyPackages(result.metafile, ROOT_DIR, pkgThirdParty);
 
       const size = statSync(absOut).size;
       pkgTotalBytes += size;
@@ -165,11 +169,21 @@ export async function buildAll({ sourcemap = false } = {}) {
       console.log(`  - ${relLabel}: ${formatBytes(size)}`);
     }
 
+    const thirdPartyList = [...pkgThirdParty.values()].sort(
+      (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
+    );
+    thirdPartyByPackage[pkg.name] = thirdPartyList;
+    if (thirdPartyList.length > 0) {
+      console.log(
+        `  Bundled third-party packages: ${thirdPartyList.map((p) => `${p.name}@${p.version} (${p.license})`).join(", ")}`,
+      );
+    }
+
     console.log(`  Total (packages/${pkg.name}): ${formatBytes(pkgTotalBytes)}`);
   }
 
   console.log("\n[build] All bundles built cleanly with zero native addons.");
-  return results;
+  return { bundles: results, thirdPartyByPackage };
 }
 
 async function main() {

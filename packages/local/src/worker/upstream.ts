@@ -7,7 +7,8 @@ import type { LocalProbeResult, LocalProxyConfig, OpenTarget } from "@antigravit
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
-const MAX_HTTP_HEADER_BYTES = 16 * 1024;
+const MAX_HTTP_CONNECT_HEADER_BYTES = 16 * 1024;
+const MAX_HTTP_REQUEST_HEADER_BYTES = 64 * 1024;
 const HEADER_TERMINATOR = Buffer.from("\r\n\r\n", "ascii");
 
 const LOCAL_PROXY_UNREACHABLE_CODES = new Set([
@@ -151,18 +152,19 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
   });
 }
 
-/**
- * Rewrites a single HTTP request line from absolute-URI to origin-form if applicable.
- * Rejects non-CONNECT `https://` absolute URIs (M9).
- */
-export function rewriteRequestLineToOriginForm(requestLine: string): string {
+interface RewrittenRequestLine {
+  line: string;
+  targetHostHeader: string | null;
+}
+
+function rewriteRequestLineWithHost(requestLine: string): RewrittenRequestLine {
   const firstSpace = requestLine.indexOf(" ");
   if (firstSpace <= 0) {
-    return requestLine;
+    return { line: requestLine, targetHostHeader: null };
   }
   const secondSpace = requestLine.indexOf(" ", firstSpace + 1);
   if (secondSpace <= firstSpace + 1) {
-    return requestLine;
+    return { line: requestLine, targetHostHeader: null };
   }
 
   const method = requestLine.slice(0, firstSpace);
@@ -178,26 +180,42 @@ export function rewriteRequestLineToOriginForm(requestLine: string): string {
   }
 
   if (!/^http:\/\//i.test(targetUri)) {
-    return requestLine;
+    return { line: requestLine, targetHostHeader: null };
   }
 
   try {
     const parsed = new URL(targetUri);
     const originPath = `${parsed.pathname || "/"}${parsed.search}`;
-    return `${method} ${originPath} ${httpVersion}`;
+    // URL.host preserves IPv6 brackets and omits default port :80 automatically
+    return {
+      line: `${method} ${originPath} ${httpVersion}`,
+      targetHostHeader: parsed.host || null,
+    };
   } catch {
-    return requestLine;
+    return { line: requestLine, targetHostHeader: null };
   }
+}
+
+/**
+ * Rewrites a single HTTP request line from absolute-URI to origin-form if applicable.
+ * Rejects non-CONNECT `https://` absolute URIs (M9).
+ */
+export function rewriteRequestLineToOriginForm(requestLine: string): string {
+  return rewriteRequestLineWithHost(requestLine).line;
 }
 
 /**
  * Rewrites the first HTTP/1.1 request header block from proxy absolute-form
  * (`METHOD http://host[:port]/path HTTP/1.1`) to origin-form (`METHOD /path HTTP/1.1`),
- * strips `Proxy-Connection` / `Proxy-Authorization` headers, and rejects non-CONNECT `https://` URIs (M9).
+ * sets/replaces the `Host` header from the parsed target URI (M5), strips
+ * `Proxy-Connection` / `Proxy-Authorization` headers, enforces a 64 KiB header limit (M4),
+ * and rejects non-CONNECT `https://` URIs (M9).
  */
 export function createHttpAbsoluteToOriginTransform(): Transform {
   let headerRewritten = false;
-  let buffered: Buffer = Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let totalBuffered = 0;
+  let prevTail: Buffer = Buffer.alloc(0);
 
   return new Transform({
     transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
@@ -207,34 +225,67 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
       }
 
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      buffered = buffered.length === 0 ? buf : Buffer.concat([buffered, buf]);
+      if (buf.length === 0) {
+        callback();
+        return;
+      }
 
-      const headerEndIdx = buffered.indexOf(HEADER_TERMINATOR);
-      if (headerEndIdx === -1) {
-        if (buffered.length > MAX_HTTP_HEADER_BYTES) {
+      const searchBuf = prevTail.length > 0 ? Buffer.concat([prevTail, buf]) : buf;
+      const idxInSearch = searchBuf.indexOf(HEADER_TERMINATOR);
+
+      if (idxInSearch === -1) {
+        chunks.push(buf);
+        totalBuffered += buf.length;
+        if (totalBuffered > MAX_HTTP_REQUEST_HEADER_BYTES) {
+          chunks.length = 0;
+          totalBuffered = 0;
+          prevTail = Buffer.alloc(0);
           callback(
             new UpstreamConnectError(
               "HTTP_PROXY_HEADER_TOO_LARGE",
-              `HTTP request headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
+              `HTTP request headers exceeded ${MAX_HTTP_REQUEST_HEADER_BYTES} bytes`,
               false,
             ),
           );
           return;
         }
+        prevTail = searchBuf.length > 3 ? searchBuf.subarray(searchBuf.length - 3) : searchBuf;
         callback();
         return;
       }
 
+      const headerEndIdx = totalBuffered - prevTail.length + idxInSearch;
+      const headerTotalBytes = headerEndIdx + HEADER_TERMINATOR.length;
+      if (headerTotalBytes > MAX_HTTP_REQUEST_HEADER_BYTES) {
+        chunks.length = 0;
+        totalBuffered = 0;
+        prevTail = Buffer.alloc(0);
+        callback(
+          new UpstreamConnectError(
+            "HTTP_PROXY_HEADER_TOO_LARGE",
+            `HTTP request headers exceeded ${MAX_HTTP_REQUEST_HEADER_BYTES} bytes`,
+            false,
+          ),
+        );
+        return;
+      }
+
       headerRewritten = true;
-      const headerBlock = buffered.subarray(0, headerEndIdx).toString("latin1");
-      const rest = buffered.subarray(headerEndIdx + HEADER_TERMINATOR.length);
-      buffered = Buffer.alloc(0);
+      chunks.push(buf);
+      const full =
+        chunks.length === 1 ? (chunks[0] ?? buf) : Buffer.concat(chunks, totalBuffered + buf.length);
+      chunks.length = 0;
+      totalBuffered = 0;
+      prevTail = Buffer.alloc(0);
+
+      const headerBlock = full.subarray(0, headerEndIdx).toString("latin1");
+      const rest = full.subarray(headerTotalBytes);
 
       const lines = headerBlock.split("\r\n");
       const firstLine = lines[0] ?? "";
-      let rewrittenFirstLine: string;
+      let rewritten: RewrittenRequestLine;
       try {
-        rewrittenFirstLine = rewriteRequestLineToOriginForm(firstLine);
+        rewritten = rewriteRequestLineWithHost(firstLine);
       } catch (err) {
         callback(err instanceof Error ? err : new Error(String(err)));
         return;
@@ -242,21 +293,31 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
 
       const filteredHeaders = lines.slice(1).filter((line) => {
         const lower = line.toLowerCase();
-        return (
-          !lower.startsWith("proxy-connection:") &&
-          !lower.startsWith("proxy-authorization:")
-        );
+        if (lower.startsWith("proxy-connection:") || lower.startsWith("proxy-authorization:")) {
+          return false;
+        }
+        if (rewritten.targetHostHeader !== null && lower.startsWith("host:")) {
+          return false;
+        }
+        return true;
       });
 
-      const rebuiltHeader = `${[rewrittenFirstLine, ...filteredHeaders].join("\r\n")}\r\n\r\n`;
+      const outLines =
+        rewritten.targetHostHeader !== null
+          ? [rewritten.line, `Host: ${rewritten.targetHostHeader}`, ...filteredHeaders]
+          : [rewritten.line, ...filteredHeaders];
+
+      const rebuiltHeader = `${outLines.join("\r\n")}\r\n\r\n`;
       callback(null, Buffer.concat([Buffer.from(rebuiltHeader, "latin1"), rest]));
     },
 
     flush(callback: TransformCallback): void {
-      if (!headerRewritten && buffered.length > 0) {
+      if (!headerRewritten && totalBuffered > 0) {
         headerRewritten = true;
-        const leftover = buffered;
-        buffered = Buffer.alloc(0);
+        const leftover = chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks, totalBuffered);
+        chunks.length = 0;
+        totalBuffered = 0;
+        prevTail = Buffer.alloc(0);
         callback(null, leftover);
         return;
       }
@@ -324,8 +385,7 @@ export async function connectViaHttpProxy(
         Host: authority,
         "Proxy-Connection": "keep-alive",
       },
-      agent: false,
-      maxHeaderSize: MAX_HTTP_HEADER_BYTES,
+      maxHeaderSize: MAX_HTTP_CONNECT_HEADER_BYTES,
       createConnection: () => {
         const s = net.createConnection({
           host: localProxy.host,
@@ -347,7 +407,8 @@ export async function connectViaHttpProxy(
       }
       req.off("connect", onConnect);
       req.off("response", onResponse);
-      req.off("error", onError);
+      // C1: Keep req's 'error' listener attached so async ECONNRESET after
+      // timeout/req.destroy() is absorbed instead of crashing the worker.
     };
 
     const fail = (err: UpstreamConnectError): void => {
@@ -401,11 +462,14 @@ export async function connectViaHttpProxy(
     };
 
     const onError = (err: NodeJS.ErrnoException): void => {
+      if (settled) {
+        return;
+      }
       if (err.code === "HPE_HEADER_OVERFLOW") {
         fail(
           new UpstreamConnectError(
             "HTTP_PROXY_HEADER_TOO_LARGE",
-            `HTTP CONNECT response headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
+            `HTTP CONNECT response headers exceeded ${MAX_HTTP_CONNECT_HEADER_BYTES} bytes`,
             false,
           ),
         );
@@ -432,7 +496,7 @@ export async function connectViaHttpProxy(
 
     req.once("connect", onConnect);
     req.once("response", onResponse);
-    req.once("error", onError);
+    req.on("error", onError);
     req.end();
   });
 }

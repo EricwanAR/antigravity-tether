@@ -23,6 +23,8 @@ export interface ProcClassifierOptions {
   tableSnapshotTtlMs?: number;
   /** Minimum cooldown between cache-miss core-PID refreshes after warm-up (default 20ms). */
   missRefreshCooldownMs?: number;
+  /** Injectable clock for deterministic tests (default `Date.now`). */
+  nowFn?: () => number;
   extraCorePids?: number[];
 }
 
@@ -38,6 +40,8 @@ export interface DetailedClassificationResult {
   pid?: number;
   exe?: string | null;
   reason: string;
+  /** True when `/proc` missed core PIDs and skipped refresh solely due to cooldown (do not cache as terminal). */
+  cooldownUnverified?: boolean;
 }
 
 export interface TrackedCorePidInfo {
@@ -74,7 +78,7 @@ type InodeLookupResult =
 type PidLookupOutcome =
   | { kind: "ide-agy"; pid: number }
   | { kind: "terminal" }
-  | { kind: "indeterminate"; reason: string };
+  | { kind: "indeterminate"; reason: string; cooldownUnverified?: boolean };
 
 interface ResolvedGeminiPaths {
   geminiDirs: string[];
@@ -528,8 +532,9 @@ export class ProcClassifier {
   private readonly cacheTtlMs: number;
   private readonly tableSnapshotTtlMs: number;
   private readonly missRefreshCooldownMs: number;
+  private readonly nowFn: () => number;
   private readonly forceUnavailable: boolean;
-  private readonly createdAt = Date.now();
+  private readonly createdAt: number;
 
   private readonly anchors = new Map<string, CoreProcessAnchor>();
   private readonly extraCorePids = new Set<number>();
@@ -553,6 +558,8 @@ export class ProcClassifier {
     this.cacheTtlMs = options?.cacheTtlMs ?? 2_000;
     this.tableSnapshotTtlMs = Math.max(0, options?.tableSnapshotTtlMs ?? 25);
     this.missRefreshCooldownMs = Math.max(0, options?.missRefreshCooldownMs ?? 20);
+    this.nowFn = options?.nowFn ?? (() => Date.now());
+    this.createdAt = this.nowFn();
     this.forceUnavailable = options?.forceUnavailable ?? false;
     this.routingMode = options?.routingMode ?? "auto";
 
@@ -751,7 +758,7 @@ export class ProcClassifier {
     }
 
     this.cachedCorePids = nextPids;
-    this.cacheUpdatedAt = Date.now();
+    this.cacheUpdatedAt = this.nowFn();
   }
 
   /**
@@ -811,6 +818,7 @@ export class ProcClassifier {
     return {
       trafficClass: null,
       reason: outcome.reason,
+      ...(outcome.cooldownUnverified ? { cooldownUnverified: true } : {}),
     };
   }
 
@@ -837,7 +845,7 @@ export class ProcClassifier {
     }
 
     const inode = inodeResult.inode;
-    const now = Date.now();
+    const now = this.nowFn();
 
     // M7: Short-TTL inode lookup cache
     if (this.tableSnapshotTtlMs > 0) {
@@ -862,9 +870,13 @@ export class ProcClassifier {
       return { kind: "ide-agy", pid: firstScan.matchedPid };
     }
 
-    // M5: Allow immediate core-PID refresh on cache miss during first 10s after start,
-    // or after tiny anti-DoS cooldown (default 20ms instead of 200ms) to catch freshly spawned agy.
+    // M5 / M6: Allow immediate core-PID refresh on cache miss during first 10s after start,
+    // or after anti-DoS cooldown (default 20ms) to catch freshly spawned agy.
+    // If skipped purely due to cooldown, DO NOT falsely lock in "terminal" — return
+    // indeterminate (`proc-cooldown-unverified`) without caching so domain rules apply safely
+    // and Keep-Alive sockets can re-verify once the cooldown elapses!
     let permissionDenied = firstScan.permissionDenied;
+    let skippedRefreshDueToCooldown = false;
     const inWarmup = now - this.createdAt < 10_000;
     if (inWarmup || now - this.lastMissRefreshAt >= this.missRefreshCooldownMs) {
       this.lastMissRefreshAt = now;
@@ -886,6 +898,8 @@ export class ProcClassifier {
           permissionDenied = true;
         }
       }
+    } else {
+      skippedRefreshDueToCooldown = true;
     }
 
     // M6: If EACCES/EPERM prevented scanning core PID fds, return indeterminate (null) so
@@ -893,6 +907,14 @@ export class ProcClassifier {
     if (permissionDenied) {
       this.lastFallbackReason = "proc-fd-permission-denied";
       return { kind: "indeterminate", reason: "proc-fd-permission-denied" };
+    }
+
+    if (skippedRefreshDueToCooldown) {
+      return {
+        kind: "indeterminate",
+        reason: "proc-cooldown-unverified",
+        cooldownUnverified: true,
+      };
     }
 
     this.putInodeCache(inode, { trafficClass: "terminal" }, now);
@@ -979,7 +1001,7 @@ export class ProcClassifier {
     kind: "tcp" | "tcp6",
     forceFresh: boolean,
   ): { content: string; fromCache: boolean } | null {
-    const now = Date.now();
+    const now = this.nowFn();
     const existing = kind === "tcp" ? this.tcpTableCache : this.tcp6TableCache;
     if (
       !forceFresh &&

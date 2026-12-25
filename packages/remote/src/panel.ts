@@ -1216,8 +1216,12 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
 
       let localFormDirty = false;
       let remoteFormDirty = false;
+      let localEditRevision = 0;
+      let remoteEditRevision = 0;
       let pendingLocalSaveId = null;
+      let pendingLocalSaveRevision = null;
       let pendingRemoteSaveId = null;
+      let pendingRemoteSaveRevision = null;
       let saveSeq = 0;
       let toastTimer = null;
 
@@ -1588,14 +1592,22 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         renderDiagnostics(state.diagnostics, Boolean(state.runningDiagnostics));
       }
 
-      // Mark forms dirty when user edits them
+      // Mark forms dirty and bump monotonic edit revisions when user edits them (L2)
       ["in-proxy-type", "in-proxy-host", "in-proxy-port"].forEach((id) => {
-        $(id).addEventListener("input", () => { localFormDirty = true; });
-        $(id).addEventListener("change", () => { localFormDirty = true; });
+        const markLocalEdited = () => {
+          localFormDirty = true;
+          localEditRevision += 1;
+        };
+        $(id).addEventListener("input", markLocalEdited);
+        $(id).addEventListener("change", markLocalEdited);
       });
       ["in-remote-port", "in-tunnel-port", "in-idle-min", "in-boot-ms", "toggle-auto-proxy"].forEach((id) => {
-        $(id).addEventListener("input", () => { remoteFormDirty = true; });
-        $(id).addEventListener("change", () => { remoteFormDirty = true; });
+        const markRemoteEdited = () => {
+          remoteFormDirty = true;
+          remoteEditRevision += 1;
+        };
+        $(id).addEventListener("input", markRemoteEdited);
+        $(id).addEventListener("change", markRemoteEdited);
       });
 
       // Header buttons
@@ -1630,9 +1642,10 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           showToast(I18N.toastInvalidLocal);
           return;
         }
-        // L1: Keep localFormDirty intact until host confirms saveResult { ok: true }
+        // L1 / L2: Capture edit revision and keep localFormDirty intact until host confirms matching saveResult
         const requestId = "local-" + (++saveSeq);
         pendingLocalSaveId = requestId;
+        pendingLocalSaveRevision = localEditRevision;
         $("btn-save-local").disabled = true;
         vscode.postMessage({ type: "saveLocalProxy", requestId, config: { type, host, port } });
       });
@@ -1663,9 +1676,10 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           showToast(I18N.toastSamePorts);
           return;
         }
-        // L1: Keep remoteFormDirty intact until host confirms saveResult { ok: true }
+        // L1 / L2: Capture edit revision and keep remoteFormDirty intact until host confirms matching saveResult
         const requestId = "remote-" + (++saveSeq);
         pendingRemoteSaveId = requestId;
+        pendingRemoteSaveRevision = remoteEditRevision;
         $("btn-save-remote").disabled = true;
         vscode.postMessage({
           type: "saveRemoteSettings",
@@ -1696,19 +1710,31 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         } else if (msg.type === "toast" && typeof msg.message === "string") {
           showToast(msg.message);
         } else if (msg.type === "saveResult") {
-          if (msg.target === "local" && (pendingLocalSaveId === null || msg.requestId === pendingLocalSaveId)) {
+          if (
+            msg.target === "local" &&
+            pendingLocalSaveId !== null &&
+            msg.requestId === pendingLocalSaveId
+          ) {
+            const submittedRevision = pendingLocalSaveRevision;
             pendingLocalSaveId = null;
+            pendingLocalSaveRevision = null;
             $("btn-save-local").disabled = false;
-            if (msg.ok) {
+            if (msg.ok && localEditRevision === submittedRevision) {
               localFormDirty = false;
             }
             if (typeof msg.message === "string" && msg.message.length > 0) {
               showToast(msg.message);
             }
-          } else if (msg.target === "remote" && (pendingRemoteSaveId === null || msg.requestId === pendingRemoteSaveId)) {
+          } else if (
+            msg.target === "remote" &&
+            pendingRemoteSaveId !== null &&
+            msg.requestId === pendingRemoteSaveId
+          ) {
+            const submittedRevision = pendingRemoteSaveRevision;
             pendingRemoteSaveId = null;
+            pendingRemoteSaveRevision = null;
             $("btn-save-remote").disabled = false;
-            if (msg.ok) {
+            if (msg.ok && remoteEditRevision === submittedRevision) {
               remoteFormDirty = false;
             }
             if (typeof msg.message === "string" && msg.message.length > 0) {

@@ -19,6 +19,10 @@ export interface ProcClassifierOptions {
   routingMode?: RoutingMode;
   homeDir?: string;
   cacheTtlMs?: number;
+  /** Short TTL for `/proc/net/tcp[6]` table snapshots & inode lookup cache (default 25ms; 0 disables). */
+  tableSnapshotTtlMs?: number;
+  /** Minimum cooldown between cache-miss core-PID refreshes after warm-up (default 20ms). */
+  missRefreshCooldownMs?: number;
   extraCorePids?: number[];
 }
 
@@ -49,7 +53,28 @@ export interface ProcClassifierDiagnosticInfo {
   serverRootDirs: string[];
   trackedCorePids: TrackedCorePidInfo[];
   trackedAgyDetected: boolean;
+  lastFallbackReason: string | null;
 }
+
+interface TableSnapshotCacheEntry {
+  content: string;
+  readAt: number;
+}
+
+interface InodeCacheEntry {
+  trafficClass: TrafficClass;
+  pid?: number;
+  expiresAt: number;
+}
+
+type InodeLookupResult =
+  | { kind: "found"; inode: string }
+  | { kind: "indeterminate"; reason: string };
+
+type PidLookupOutcome =
+  | { kind: "ide-agy"; pid: number }
+  | { kind: "terminal" }
+  | { kind: "indeterminate"; reason: string };
 
 interface ResolvedGeminiPaths {
   geminiDirs: string[];
@@ -501,7 +526,10 @@ export class ProcClassifier {
   private readonly platform: NodeJS.Platform;
   private readonly homeDir: string;
   private readonly cacheTtlMs: number;
+  private readonly tableSnapshotTtlMs: number;
+  private readonly missRefreshCooldownMs: number;
   private readonly forceUnavailable: boolean;
+  private readonly createdAt = Date.now();
 
   private readonly anchors = new Map<string, CoreProcessAnchor>();
   private readonly extraCorePids = new Set<number>();
@@ -509,14 +537,22 @@ export class ProcClassifier {
 
   private cachedCorePids = new Set<number>();
   private cacheUpdatedAt = 0;
+  private lastMissRefreshAt = 0;
   private routingMode: RoutingMode;
   private procReadable: boolean;
+  private lastFallbackReason: string | null = null;
+
+  private tcpTableCache: TableSnapshotCacheEntry | null = null;
+  private tcp6TableCache: TableSnapshotCacheEntry | null = null;
+  private readonly inodeCache = new Map<string, InodeCacheEntry>();
 
   constructor(options?: ProcClassifierOptions) {
     this.procRoot = options?.procRoot ?? "/proc";
     this.platform = options?.platform ?? process.platform;
     this.homeDir = options?.homeDir ?? os.homedir();
     this.cacheTtlMs = options?.cacheTtlMs ?? 2_000;
+    this.tableSnapshotTtlMs = Math.max(0, options?.tableSnapshotTtlMs ?? 25);
+    this.missRefreshCooldownMs = Math.max(0, options?.missRefreshCooldownMs ?? 20);
     this.forceUnavailable = options?.forceUnavailable ?? false;
     this.routingMode = options?.routingMode ?? "auto";
 
@@ -529,6 +565,13 @@ export class ProcClassifier {
     }
 
     this.procReadable = this.probeProcReadable();
+    if (!this.procReadable) {
+      this.lastFallbackReason = this.forceUnavailable
+        ? "forced-unavailable"
+        : this.platform !== "linux"
+          ? `non-linux:${this.platform}`
+          : "proc-net-tcp-unreadable";
+    }
   }
 
   getRoutingMode(): RoutingMode {
@@ -594,6 +637,7 @@ export class ProcClassifier {
       serverRootDirs: [...this.knownServerRootDirs],
       trackedCorePids,
       trackedAgyDetected,
+      lastFallbackReason: this.lastFallbackReason,
     };
   }
 
@@ -712,8 +756,9 @@ export class ProcClassifier {
 
   /**
    * Classifies an incoming TCP connection to the local proxy listener.
-   * Returns `"ide-agy"`, `"terminal"`, or `null` when operating in `"domain-manual"` or
-   * `"domain-fallback"` mode.
+   * Returns `"ide-agy"`, confirmed `"terminal"`, or `null` when operating in
+   * `"domain-manual"` / `"domain-fallback"` mode or when classification is indeterminate
+   * (e.g. `EACCES`/`EPERM` on `/proc/<pid>/fd`, unreadable `tcp6`, or vanished socket inode).
    */
   classifyConnection(info: ConnectionEndpointInfo): TrafficClass | null {
     // Fast-path: manual domain mode skips ALL /proc I/O immediately!
@@ -724,11 +769,14 @@ export class ProcClassifier {
       return null;
     }
 
-    const matchedPid = this.findMatchingCorePidForConnection(info);
-    if (matchedPid === "fallback") {
-      return null;
+    const outcome = this.classifyConnectionInternal(info);
+    if (outcome.kind === "ide-agy") {
+      return "ide-agy";
     }
-    return matchedPid !== null ? "ide-agy" : "terminal";
+    if (outcome.kind === "terminal") {
+      return "terminal";
+    }
+    return null;
   }
 
   /**
@@ -739,28 +787,34 @@ export class ProcClassifier {
       return { trafficClass: null, reason: "domain-manual" };
     }
     if (!this.procReadable) {
-      return { trafficClass: null, reason: "domain-fallback" };
+      return {
+        trafficClass: null,
+        reason: this.lastFallbackReason ?? "domain-fallback",
+      };
     }
 
-    const matchedPid = this.findMatchingCorePidForConnection(info);
-    if (matchedPid === "fallback") {
-      return { trafficClass: null, reason: "domain-fallback" };
-    }
-    if (matchedPid !== null) {
+    const outcome = this.classifyConnectionInternal(info);
+    if (outcome.kind === "ide-agy") {
       return {
         trafficClass: "ide-agy",
-        pid: matchedPid,
-        exe: readProcExe(this.procRoot, matchedPid),
+        pid: outcome.pid,
+        exe: readProcExe(this.procRoot, outcome.pid),
         reason: "proc-core-pid",
       };
     }
+    if (outcome.kind === "terminal") {
+      return {
+        trafficClass: "terminal",
+        reason: "proc-non-core",
+      };
+    }
     return {
-      trafficClass: "terminal",
-      reason: "proc-non-core",
+      trafficClass: null,
+      reason: outcome.reason,
     };
   }
 
-  private findMatchingCorePidForConnection(info: ConnectionEndpointInfo): number | null | "fallback" {
+  private classifyConnectionInternal(info: ConnectionEndpointInfo): PidLookupOutcome {
     const { remoteAddress, remotePort, localAddress, localPort } = info;
     if (
       !remoteAddress ||
@@ -768,34 +822,52 @@ export class ProcClassifier {
       remotePort === undefined ||
       localPort === undefined
     ) {
-      return null;
+      return { kind: "indeterminate", reason: "missing-socket-endpoint" };
     }
 
-    const inode = this.lookupClientSocketInode(
+    const inodeResult = this.lookupClientSocketInode(
       remoteAddress,
       remotePort,
       localAddress,
       localPort,
     );
-    if (inode === null) {
-      if (!this.procReadable) {
-        return "fallback";
-      }
-      return null;
+    if (inodeResult.kind === "indeterminate") {
+      this.lastFallbackReason = inodeResult.reason;
+      return inodeResult;
     }
 
+    const inode = inodeResult.inode;
     const now = Date.now();
+
+    // M7: Short-TTL inode lookup cache
+    if (this.tableSnapshotTtlMs > 0) {
+      const cached = this.inodeCache.get(inode);
+      if (cached && cached.expiresAt > now) {
+        return cached.trafficClass === "ide-agy" && cached.pid !== undefined
+          ? { kind: "ide-agy", pid: cached.pid }
+          : { kind: "terminal" };
+      }
+      if (cached) {
+        this.inodeCache.delete(inode);
+      }
+    }
+
     if (this.cacheUpdatedAt === 0 || now - this.cacheUpdatedAt > this.cacheTtlMs) {
       this.refreshCorePids();
     }
 
-    const hit = this.findPidOwningInode(inode, this.cachedCorePids);
-    if (hit !== null) {
-      return hit;
+    const firstScan = this.findPidOwningInode(inode, this.cachedCorePids);
+    if (firstScan.matchedPid !== null) {
+      this.putInodeCache(inode, { trafficClass: "ide-agy", pid: firstScan.matchedPid }, now);
+      return { kind: "ide-agy", pid: firstScan.matchedPid };
     }
 
-    // On cache miss, refresh once if cache is older than 200ms (catches newly spawned agy processes)
-    if (now - this.cacheUpdatedAt > 200) {
+    // M5: Allow immediate core-PID refresh on cache miss during first 10s after start,
+    // or after tiny anti-DoS cooldown (default 20ms instead of 200ms) to catch freshly spawned agy.
+    let permissionDenied = firstScan.permissionDenied;
+    const inWarmup = now - this.createdAt < 10_000;
+    if (inWarmup || now - this.lastMissRefreshAt >= this.missRefreshCooldownMs) {
+      this.lastMissRefreshAt = now;
       const previous = this.cachedCorePids;
       this.refreshCorePids();
       const newlyAdded = new Set<number>();
@@ -805,14 +877,43 @@ export class ProcClassifier {
         }
       }
       if (newlyAdded.size > 0) {
-        const retryHit = this.findPidOwningInode(inode, newlyAdded);
-        if (retryHit !== null) {
-          return retryHit;
+        const retryScan = this.findPidOwningInode(inode, newlyAdded);
+        if (retryScan.matchedPid !== null) {
+          this.putInodeCache(inode, { trafficClass: "ide-agy", pid: retryScan.matchedPid }, now);
+          return { kind: "ide-agy", pid: retryScan.matchedPid };
+        }
+        if (retryScan.permissionDenied) {
+          permissionDenied = true;
         }
       }
     }
 
-    return null;
+    // M6: If EACCES/EPERM prevented scanning core PID fds, return indeterminate (null) so
+    // routing falls back to proxyDomains instead of silently bypassing as "terminal"!
+    if (permissionDenied) {
+      this.lastFallbackReason = "proc-fd-permission-denied";
+      return { kind: "indeterminate", reason: "proc-fd-permission-denied" };
+    }
+
+    this.putInodeCache(inode, { trafficClass: "terminal" }, now);
+    return { kind: "terminal" };
+  }
+
+  private putInodeCache(
+    inode: string,
+    entry: { trafficClass: TrafficClass; pid?: number },
+    now: number,
+  ): void {
+    if (this.tableSnapshotTtlMs <= 0) {
+      return;
+    }
+    if (this.inodeCache.size >= 256) {
+      this.inodeCache.clear();
+    }
+    this.inodeCache.set(inode, {
+      ...entry,
+      expiresAt: now + this.tableSnapshotTtlMs,
+    });
   }
 
   private probeProcReadable(): boolean {
@@ -827,8 +928,9 @@ export class ProcClassifier {
     }
   }
 
-  private switchToFallback(): void {
+  private switchToFallback(reason = "proc-net-tcp-unreadable"): void {
     this.procReadable = false;
+    this.lastFallbackReason = reason;
   }
 
   private matchesKnownServerDir(exePath: string): boolean {
@@ -873,68 +975,145 @@ export class ProcClassifier {
     return false;
   }
 
+  private readNetTable(
+    kind: "tcp" | "tcp6",
+    forceFresh: boolean,
+  ): { content: string; fromCache: boolean } | null {
+    const now = Date.now();
+    const existing = kind === "tcp" ? this.tcpTableCache : this.tcp6TableCache;
+    if (
+      !forceFresh &&
+      this.tableSnapshotTtlMs > 0 &&
+      existing !== null &&
+      now - existing.readAt <= this.tableSnapshotTtlMs
+    ) {
+      return { content: existing.content, fromCache: true };
+    }
+
+    let content: string;
+    try {
+      content = fs.readFileSync(path.join(this.procRoot, "net", kind), "utf8");
+    } catch {
+      return null;
+    }
+
+    if (this.tableSnapshotTtlMs > 0) {
+      const entry: TableSnapshotCacheEntry = { content, readAt: now };
+      if (kind === "tcp") {
+        this.tcpTableCache = entry;
+      } else {
+        this.tcp6TableCache = entry;
+      }
+    }
+    return { content, fromCache: false };
+  }
+
   private lookupClientSocketInode(
     clientAddress: string,
     clientPort: number,
     serverAddress: string,
     serverPort: number,
-  ): string | null {
-    // Try IPv4 table first when addresses are IPv4 or IPv4-mapped IPv6
+  ): InodeLookupResult {
     const localHex4 = formatIpv4PortHex(clientAddress, clientPort);
     const remoteHex4 = formatIpv4PortHex(serverAddress, serverPort);
-    if (localHex4 !== null && remoteHex4 !== null) {
-      let tcpTable: string;
-      try {
-        tcpTable = fs.readFileSync(path.join(this.procRoot, "net", "tcp"), "utf8");
-      } catch {
-        this.switchToFallback();
-        return null;
-      }
-      const found = parseProcNetTcpInode(tcpTable, localHex4, remoteHex4);
-      if (found !== null) {
-        return found;
-      }
-    }
-
-    // Try IPv6 table for ::1 or IPv4-mapped IPv6 sockets
     const localHex6 = formatIpv6PortHex(clientAddress, clientPort);
     const remoteHex6 = formatIpv6PortHex(serverAddress, serverPort);
-    if (localHex6 !== null && remoteHex6 !== null) {
-      try {
-        const tcp6Table = fs.readFileSync(path.join(this.procRoot, "net", "tcp6"), "utf8");
-        const found6 = parseProcNetTcpInode(tcp6Table, localHex6, remoteHex6);
-        if (found6 !== null) {
-          return found6;
+
+    const searchTables = (forceFresh: boolean): {
+      found: string | null;
+      usedCache: boolean;
+      tcpUnreadable: boolean;
+      tcp6Unreadable: boolean;
+    } => {
+      let usedCache = false;
+      let tcpUnreadable = false;
+      let tcp6Unreadable = false;
+
+      if (localHex4 !== null && remoteHex4 !== null) {
+        const snap = this.readNetTable("tcp", forceFresh);
+        if (snap === null) {
+          tcpUnreadable = true;
+        } else {
+          usedCache = usedCache || snap.fromCache;
+          const found = parseProcNetTcpInode(snap.content, localHex4, remoteHex4);
+          if (found !== null) {
+            return { found, usedCache, tcpUnreadable, tcp6Unreadable };
+          }
         }
-      } catch {
-        // tcp6 may not exist if IPv6 is disabled in kernel
+      }
+
+      if (localHex6 !== null && remoteHex6 !== null) {
+        const snap6 = this.readNetTable("tcp6", forceFresh);
+        if (snap6 === null) {
+          tcp6Unreadable = true;
+        } else {
+          usedCache = usedCache || snap6.fromCache;
+          const found6 = parseProcNetTcpInode(snap6.content, localHex6, remoteHex6);
+          if (found6 !== null) {
+            return { found: found6, usedCache, tcpUnreadable, tcp6Unreadable };
+          }
+        }
+      }
+
+      return { found: null, usedCache, tcpUnreadable, tcp6Unreadable };
+    };
+
+    let pass = searchTables(false);
+    if (pass.found !== null) {
+      return { kind: "found", inode: pass.found };
+    }
+
+    // If a cached snapshot missed a brand-new socket, re-read fresh once before declaring indeterminate
+    if (pass.usedCache) {
+      pass = searchTables(true);
+      if (pass.found !== null) {
+        return { kind: "found", inode: pass.found };
       }
     }
 
-    return null;
+    if (pass.tcpUnreadable) {
+      this.switchToFallback("proc-net-tcp-unreadable");
+      return { kind: "indeterminate", reason: "proc-net-tcp-unreadable" };
+    }
+    if (localHex4 === null && pass.tcp6Unreadable) {
+      return { kind: "indeterminate", reason: "proc-net-tcp6-unreadable" };
+    }
+    return { kind: "indeterminate", reason: "socket-inode-not-found" };
   }
 
-  private findPidOwningInode(inode: string, pids: ReadonlySet<number>): number | null {
+  private findPidOwningInode(
+    inode: string,
+    pids: ReadonlySet<number>,
+  ): { matchedPid: number | null; permissionDenied: boolean } {
     const target = `socket:[${inode}]`;
+    let permissionDenied = false;
+
     for (const pid of pids) {
       const fdDir = path.join(this.procRoot, String(pid), "fd");
       let fds: string[];
       try {
         fds = fs.readdirSync(fdDir);
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM") {
+          permissionDenied = true;
+        }
         continue;
       }
       for (const fd of fds) {
         try {
           const link = fs.readlinkSync(path.join(fdDir, fd));
           if (link === target) {
-            return pid;
+            return { matchedPid: pid, permissionDenied };
           }
-        } catch {
-          // fd closed concurrently
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "EACCES" || code === "EPERM") {
+            permissionDenied = true;
+          }
         }
       }
     }
-    return null;
+    return { matchedPid: null, permissionDenied };
   }
 }

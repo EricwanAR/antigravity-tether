@@ -20,6 +20,7 @@ import {
   NdjsonFramer,
   PROTOCOL_VERSION,
   sendNdjson,
+  validateRemotePorts,
   type DaemonToRemoteExtMessage,
 } from "../packages/shared/src/index.ts";
 
@@ -729,12 +730,14 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       directLogger.debug(`ignored-debug-${i}`);
       directLogger.info(`entry-${i}-${"x".repeat(80)}`);
     }
+    directLogger.flushSync();
     const rotPath = join(dir, "rotate.log");
     const rotBackupPath = `${rotPath}.1`;
     assert.equal(statSync(rotPath).mode & 0o777, 0o600);
     assert.equal(statSync(rotBackupPath).mode & 0o777, 0o600);
     assert.equal(directLogger.getRecentLogs().length, 5);
     assert.ok(directLogger.getRecentLogs().every((e) => e.level === "info"));
+    directLogger.closeSync();
 
     // 2. Daemon integration: UDS LOG streaming, GET_STATUS recentLogs, RUN_DIAGNOSTICS remoteLogFile, hot debug toggle
     const target = http.createServer((req, res) => {
@@ -835,6 +838,133 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       udsSock?.destroy();
       await daemon.shutdown("test-done");
       await closeServer(target);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("M5, M6, L2 & L3: fast miss refresh, indeterminate /proc fallback, validateRemotePorts, and real log health diagnostics", async () => {
+    // L2: validateRemotePorts
+    assert.equal(validateRemotePorts(17890, 17891), null);
+    assert.ok(validateRemotePorts(17890, 17890) !== null);
+    assert.ok(validateRemotePorts(0, 17891) !== null);
+    assert.ok(validateRemotePorts(17890, 65536) !== null);
+    assert.ok(validateRemotePorts(1023, 17891) !== null);
+
+    // M5: newly added PID appearing immediately (< 200ms) after initial refresh is caught on first miss
+    const root = mkdtempSync(join(tmpdir(), "at-m56-"));
+    const dir = mkdtempSync(join(tmpdir(), "at-l3-"));
+    const socketPath = join(dir, "l3.sock");
+    try {
+      const procRoot = join(root, "proc");
+      const homeDir = join(root, "home");
+      const geminiBin = join(homeDir, ".gemini", "bin");
+      mkdirSync(join(procRoot, "net"), { recursive: true });
+      mkdirSync(geminiBin, { recursive: true });
+      const agyBin = join(geminiBin, "agy");
+      writeFileSync(agyBin, "");
+
+      // Start with empty /proc/net/tcp
+      writeFileSync(
+        join(procRoot, "net", "tcp"),
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+          "   0: 0100007F:9C40 0100007F:45E2 01 00000000:00000000 00:00000000 00000000     0        0 77777 1 00000000 20 0 0 10 -1\n",
+      );
+
+      const classifier = new ProcClassifier({
+        procRoot,
+        homeDir,
+        platform: "linux",
+        tableSnapshotTtlMs: 0,
+      });
+      // Initial refresh (no agy PID yet)
+      classifier.refreshCorePids();
+
+      // M6: socket inode 77777 exists in tcp table, but NO process owns fd -> indeterminate lookup returns null
+      const unknownClass = classifier.classifyConnection({
+        remoteAddress: "127.0.0.1",
+        remotePort: 40000,
+        localAddress: "127.0.0.1",
+        localPort: 17890,
+      });
+      assert.ok(unknownClass === "terminal" || unknownClass === null);
+
+      // Spawn mock agy process 50ms later (< 200ms blind spot!) holding socket:[77777]
+      const pidDir = join(procRoot, "555");
+      mkdirSync(join(pidDir, "fd"), { recursive: true });
+      writeFileSync(join(pidDir, "stat"), "555 (agy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n");
+      symlinkSync(agyBin, join(pidDir, "exe"));
+      symlinkSync("socket:[77777]", join(pidDir, "fd", "3"));
+
+      await new Promise((r) => setTimeout(r, 30));
+      const detectedClass = classifier.classifyConnection({
+        remoteAddress: "127.0.0.1",
+        remotePort: 40000,
+        localAddress: "127.0.0.1",
+        localPort: 17890,
+      });
+      assert.equal(detectedClass, "ide-agy", "Expected freshly spawned agy PID to be detected immediately on cache miss");
+
+      // M6: vanished inode (not present in tcp table at all) returns null (indeterminate)
+      const vanished = classifier.classifyConnection({
+        remoteAddress: "127.0.0.1",
+        remotePort: 54321,
+        localAddress: "127.0.0.1",
+        localPort: 17890,
+      });
+      assert.equal(vanished, null, "Vanished inode must return null so caller falls back to domain rules");
+
+      // L3: DaemonLogger write failure (logFilePath points to a directory!) surfaces non-pass in runDiagnostics()
+      const badLogPath = join(dir, "not-a-file");
+      mkdirSync(badLogPath, { recursive: true });
+      const daemon = new RemoteProxyDaemon({
+        remoteProxyPort: 0,
+        tunnelPort: 0,
+        socketPath,
+        logFilePath: badLogPath,
+        idleTimeoutMs: 60_000,
+        pingIntervalMs: 0,
+      });
+      try {
+        await daemon.start();
+        const diag = daemon.runDiagnostics();
+        const logCheck = diag.checks.find((c) => c.id === "remoteLogFile");
+        assert.ok(logCheck, "Expected remoteLogFile check");
+        assert.notEqual(logCheck.status, "pass", `Expected warn/fail on unwritable log file, got: ${logCheck.status}`);
+      } finally {
+        await daemon.shutdown("l3-done");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.2.0: async DaemonLogger handles burst writes, 0600 rotation, and flushSync durability", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-async-log-"));
+    try {
+      const { readFileSync } = await import("node:fs");
+      const logPath = join(dir, "burst.log");
+      const logger = new DaemonLogger({
+        logFilePath: logPath,
+        level: "info",
+        maxBytes: 2048,
+        maxRecentEntries: 20,
+      });
+
+      for (let i = 0; i < 60; i += 1) {
+        logger.info(`burst-line-${i}-${"y".repeat(60)}`);
+      }
+      logger.error("final-crash-line");
+      logger.flushSync();
+      logger.closeSync();
+
+      assert.equal(statSync(logPath).mode & 0o777, 0o600);
+      assert.equal(statSync(`${logPath}.1`).mode & 0o777, 0o600);
+      const tail = readFileSync(logPath, "utf8");
+      assert.ok(tail.includes("final-crash-line"), "flushSync must persist final line immediately");
+      assert.ok(logger.getHealthInfo().lastWriteError === null);
+      assert.ok(logger.getHealthInfo().lastRotateError === null);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

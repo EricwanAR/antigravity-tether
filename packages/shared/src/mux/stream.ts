@@ -62,6 +62,12 @@ export class MuxStream extends Duplex {
   // Lifecycle state
   private isReset = false;
   private closedNotified = false;
+  private earlyError: Error | null = null;
+  private readonly onEarlyError: (err: Error) => void;
+  private readonly onNewListener: (
+    event: string | symbol,
+    listener: (...args: unknown[]) => void,
+  ) => void;
 
   constructor(options: MuxStreamOptions) {
     const initialWindowSize = options.initialWindowSize ?? DEFAULT_INITIAL_WINDOW_SIZE;
@@ -88,6 +94,21 @@ export class MuxStream extends Duplex {
 
     this.sendWindow = this.initialWindowSize;
     this.recvWindow = this.initialWindowSize;
+
+    // Early-error guard: prevents uncaught "Unhandled 'error' event" crashes if a stream
+    // is reset/destroyed before the caller has had a microtask to attach an 'error' listener.
+    // Automatically detaches as soon as the caller registers its own 'error' listener.
+    this.onEarlyError = (err: Error) => {
+      this.earlyError = err;
+    };
+    this.onNewListener = (event, listener) => {
+      if (event === "error" && listener !== this.onEarlyError) {
+        this.off("error", this.onEarlyError);
+        this.off("newListener", this.onNewListener);
+      }
+    };
+    this.on("error", this.onEarlyError);
+    this.on("newListener", this.onNewListener);
   }
 
   get currentSendWindow(): number {
@@ -96,6 +117,13 @@ export class MuxStream extends Duplex {
 
   get currentRecvWindow(): number {
     return this.recvWindow;
+  }
+
+  /**
+   * Error captured before any user `'error'` listener was attached (if any).
+   */
+  get capturedEarlyError(): Error | null {
+    return this.earlyError;
   }
 
   /**

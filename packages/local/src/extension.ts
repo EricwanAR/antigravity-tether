@@ -33,6 +33,7 @@ import {
 import type {
   AntigravityVersionResult,
   ConnectTunnelPayload,
+  ConnectTunnelResult,
   LocalExtToWorkerMessage,
   LocalProbeResult,
   LocalProxyConfig,
@@ -51,7 +52,7 @@ import type {
 const CMD_LOCAL_STATUS = "antigravityTether.localStatus" as const;
 const CMD_LOCAL_STATUS_BAR_CLICK = "antigravityTether.internal.local.statusBarClick" as const;
 const CMD_LOCAL_OPEN_SETTINGS = "antigravityTether.internal.local.openSettings" as const;
-const WORKER_REQUEST_TIMEOUT_MS = 10_000;
+const WORKER_REQUEST_TIMEOUT_MS = 12_000;
 const REMOTE_EXT_GRACE_DELAY_MS = 4_000;
 
 const HOVER_TRUSTED_COMMANDS: readonly string[] = [
@@ -71,6 +72,12 @@ interface PendingWorkerRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface WorkerStatusReply {
+  status: LocalWorkerStatus;
+  error?: string;
+  fatal?: boolean;
 }
 
 interface StatusBarRenderState {
@@ -99,7 +106,7 @@ class LocalWorkerClient {
 
   private readonly pendingStatusRequests = new Map<
     string,
-    PendingWorkerRequest<LocalWorkerStatus>
+    PendingWorkerRequest<WorkerStatusReply>
   >();
   private readonly pendingProbeRequests = new Map<
     string,
@@ -166,38 +173,50 @@ class LocalWorkerClient {
     tokenHex: string;
     localProxy: LocalProxyConfig;
     tunnelPort?: number;
-  }): Promise<LocalWorkerStatus> {
+  }): Promise<ConnectTunnelResult> {
     this.ensureRunning();
-    return this.sendStatusRequest({
+    const reply = await this.sendStatusRequest({
       type: "CONNECT",
       tunnelUri: payload.tunnelUri,
       tokenHex: payload.tokenHex,
       localProxy: payload.localProxy,
       tunnelPort: payload.tunnelPort,
     });
+    if (reply.fatal === true) {
+      return {
+        ok: false,
+        status: reply.status,
+        error: reply.error ?? reply.status.lastError ?? "Tunnel connection failed",
+        fatal: true,
+      };
+    }
+    return { ok: true, status: reply.status };
   }
 
   async disconnect(reason?: string): Promise<LocalWorkerStatus> {
     this.ensureRunning();
-    return this.sendStatusRequest({
+    const reply = await this.sendStatusRequest({
       type: "DISCONNECT",
       reason,
     });
+    return reply.status;
   }
 
   async updateLocalProxy(localProxy: LocalProxyConfig): Promise<LocalWorkerStatus> {
     this.ensureRunning();
-    return this.sendStatusRequest({
+    const reply = await this.sendStatusRequest({
       type: "UPDATE_LOCAL_PROXY",
       localProxy,
     });
+    return reply.status;
   }
 
   async getStatus(): Promise<LocalWorkerStatus> {
     this.ensureRunning();
-    return this.sendStatusRequest({
+    const reply = await this.sendStatusRequest({
       type: "GET_STATUS",
     });
+    return reply.status;
   }
 
   async probeLocalProxy(
@@ -274,9 +293,9 @@ class LocalWorkerClient {
       | Omit<Extract<LocalExtToWorkerMessage, { type: "DISCONNECT" }>, "requestId">
       | Omit<Extract<LocalExtToWorkerMessage, { type: "UPDATE_LOCAL_PROXY" }>, "requestId">
       | Omit<Extract<LocalExtToWorkerMessage, { type: "GET_STATUS" }>, "requestId">,
-  ): Promise<LocalWorkerStatus> {
+  ): Promise<WorkerStatusReply> {
     const requestId = this.allocateRequestId();
-    return new Promise<LocalWorkerStatus>((resolve, reject) => {
+    return new Promise<WorkerStatusReply>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingStatusRequests.delete(requestId);
         reject(new Error(`Worker request ${msg.type} timed out`));
@@ -307,7 +326,11 @@ class LocalWorkerClient {
           if (pending) {
             this.pendingStatusRequests.delete(msg.requestId);
             clearTimeout(pending.timer);
-            pending.resolve(msg.status);
+            pending.resolve({
+              status: msg.status,
+              error: msg.error,
+              fatal: msg.fatal,
+            });
           }
         }
         break;
@@ -462,6 +485,29 @@ export function activate(context: vscode.ExtensionContext): void {
   let activeRemoteWindowId: string | null = null;
   let panelController: LocalStatusPanelController | null = null;
   let lastStatusBarRender: StatusBarRenderState | null = null;
+  let proxyConfigRevision = 0;
+  let suppressConfigEventsDepth = 0;
+
+  const createFallbackStatus = (error: string): LocalWorkerStatus => {
+    const cached = workerClient.getCachedStatus();
+    if (cached) {
+      return { ...cached, lastError: error };
+    }
+    return {
+      state: "disconnected",
+      localProxy: readLocalProxyConfig(),
+      tunnelEndpoint: null,
+      rttMs: null,
+      activeStreams: 0,
+      totalStreams: 0,
+      bytesUp: 0,
+      bytesDown: 0,
+      connectedAt: null,
+      reconnectAttempt: 0,
+      lastError: error,
+      pid: null,
+    };
+  };
 
   // Single unified bottom-left status bar owned by the Local UI Extension Host
   const statusBar = vscode.window.createStatusBarItem(
@@ -702,13 +748,17 @@ export function activate(context: vscode.ExtensionContext): void {
   const runProbe = async (
     overrideConfig?: LocalProxyConfig,
     timeoutMs?: number,
+    expectedRevision?: number,
   ): Promise<LocalProbeResult> => {
+    const rev = expectedRevision ?? proxyConfigRevision;
     const config = overrideConfig ?? readLocalProxyConfig();
     const result = await workerClient.probeLocalProxy(config, timeoutMs);
-    lastProbe = result;
-    localProxyReachable = result.ok;
-    updateStatusBar();
-    refreshPanelIfOpen();
+    if (rev === proxyConfigRevision) {
+      lastProbe = result;
+      localProxyReachable = result.ok;
+      updateStatusBar();
+      refreshPanelIfOpen();
+    }
     return result;
   };
 
@@ -753,22 +803,38 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // 4. Control-plane JSON-RPC commands (control only — never data!)
   context.subscriptions.push(
-    vscode.commands.registerCommand(CMD_LOCAL_CONNECT_TUNNEL, async (rawPayload: unknown) => {
-      remoteContacted = true;
-      remoteMissing = false;
-      const payload = validateConnectPayload(rawPayload);
-      activeRemoteWindowId = payload.remoteWindowId;
-      const localProxy = payload.localProxy ?? readLocalProxyConfig();
-      const status = await workerClient.connect({
-        tunnelUri: payload.tunnelUri,
-        tokenHex: payload.tokenHex,
-        localProxy,
-        tunnelPort: payload.tunnelPort,
-      });
-      updateStatusBar();
-      refreshPanelIfOpen();
-      return { ok: true, status };
-    }),
+    vscode.commands.registerCommand(
+      CMD_LOCAL_CONNECT_TUNNEL,
+      async (rawPayload: unknown): Promise<ConnectTunnelResult> => {
+        remoteContacted = true;
+        remoteMissing = false;
+        try {
+          const payload = validateConnectPayload(rawPayload);
+          activeRemoteWindowId = payload.remoteWindowId;
+          const localProxy = payload.localProxy ?? readLocalProxyConfig();
+          const result = await workerClient.connect({
+            tunnelUri: payload.tunnelUri,
+            tokenHex: payload.tokenHex,
+            localProxy,
+            tunnelPort: payload.tunnelPort,
+          });
+          updateStatusBar();
+          refreshPanelIfOpen();
+          return result;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          output.error(`[connectTunnel] ${message}`);
+          updateStatusBar();
+          refreshPanelIfOpen();
+          return {
+            ok: false,
+            status: createFallbackStatus(message),
+            error: message,
+            fatal: true,
+          };
+        }
+      },
+    ),
   );
 
   context.subscriptions.push(
@@ -846,12 +912,19 @@ export function activate(context: vscode.ExtensionContext): void {
       remoteContacted = true;
       remoteMissing = false;
       const nextConfig = validateLocalProxyConfig(rawProxy);
+      proxyConfigRevision += 1;
+      const rev = proxyConfigRevision;
       const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
-      await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
-      await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+      suppressConfigEventsDepth += 1;
+      try {
+        await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
+        await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
+        await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+      } finally {
+        suppressConfigEventsDepth -= 1;
+      }
       await workerClient.updateLocalProxy(nextConfig);
-      const probe = await runProbe(nextConfig);
+      const probe = await runProbe(nextConfig, undefined, rev);
       return {
         ok: true,
         localProxy: nextConfig,
@@ -902,15 +975,20 @@ export function activate(context: vscode.ExtensionContext): void {
   // 5. Watch local proxy configuration changes -> live-update worker & re-probe
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {
+      if (suppressConfigEventsDepth > 0) {
+        return;
+      }
       if (
         event.affectsConfiguration(`${CONFIG_SECTION}.localProxyHost`) ||
         event.affectsConfiguration(`${CONFIG_SECTION}.localProxyPort`) ||
         event.affectsConfiguration(`${CONFIG_SECTION}.localProxyType`)
       ) {
+        proxyConfigRevision += 1;
+        const rev = proxyConfigRevision;
         const updated = readLocalProxyConfig();
         void workerClient
           .updateLocalProxy(updated)
-          .then(() => runProbe(updated))
+          .then(() => runProbe(updated, undefined, rev))
           .catch((err: unknown) => {
             output.warn(
               `[config] Failed to apply local proxy config update: ${err instanceof Error ? err.message : String(err)}`,
@@ -982,10 +1060,30 @@ export function activate(context: vscode.ExtensionContext): void {
     const nextHost = hostInput.trim();
     const nextPort = Number(portInput.trim());
 
+    const nextConfig: LocalProxyConfig = {
+      type: nextType,
+      host: nextHost,
+      port: nextPort,
+    };
+
+    proxyConfigRevision += 1;
+    const rev = proxyConfigRevision;
     const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-    await cfg.update("localProxyType", nextType, vscode.ConfigurationTarget.Global);
-    await cfg.update("localProxyHost", nextHost, vscode.ConfigurationTarget.Global);
-    await cfg.update("localProxyPort", nextPort, vscode.ConfigurationTarget.Global);
+    suppressConfigEventsDepth += 1;
+    try {
+      await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
+      await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
+      await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+    } finally {
+      suppressConfigEventsDepth -= 1;
+    }
+
+    await workerClient.updateLocalProxy(nextConfig);
+    void runProbe(nextConfig, undefined, rev).catch((err: unknown) => {
+      output.warn(
+        `[probe] Local proxy probe after interactive config failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 
     const endpoint = `${nextType}://${nextHost}:${nextPort}`;
     void vscode.window.showInformationMessage(

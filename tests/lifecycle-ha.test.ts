@@ -563,4 +563,510 @@ describe("lifecycle, FD handover, boot queue, HA failover, and idle auto-exit", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("H4: preserves TCP FIN half-close semantics on both early-buffered and post-handover SCM_RIGHTS sockets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-h4-test-"));
+    const socketPath = join(dir, "h4.sock");
+    const responseBody = "Z".repeat(24 * 1024);
+
+    // Delayed direct target that responds AFTER client sends TCP FIN
+    const target = net.createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      let reqBuf = "";
+      sock.on("data", (c: Buffer) => {
+        reqBuf += c.toString("latin1");
+      });
+      sock.on("end", () => {
+        assert.ok(reqBuf.includes("GET /half-open"));
+        setTimeout(() => {
+          sock.end(
+            `HTTP/1.1 200 OK\r\nContent-Length: ${responseBody.length}\r\nConnection: close\r\n\r\n${responseBody}`,
+          );
+        }, 50);
+      });
+    });
+    const targetPort = await listen(target);
+    const proxyPort = await allocateFreePort();
+    const tunnelPort = await allocateFreePort();
+
+    const sendHalfOpenRequest = (): Promise<string> => {
+      return new Promise((resolve, reject) => {
+        const sock = net.connect(proxyPort, "127.0.0.1");
+        const chunks: Buffer[] = [];
+        sock.once("error", reject);
+        sock.once("connect", () => {
+          sock.write(
+            `GET http://127.0.0.1:${targetPort}/half-open HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`,
+          );
+          sock.end(); // Client sends TCP FIN immediately!
+        });
+        sock.on("data", (c: Buffer) => chunks.push(c));
+        sock.once("end", () => resolve(Buffer.concat(chunks).toString("latin1")));
+      });
+    };
+
+    let udsSock: net.Socket | null = null;
+    try {
+      const workerScriptPath = new URL(
+        "../packages/remote/src/worker/remote-proxy-worker.ts",
+        import.meta.url,
+      ).pathname;
+
+      const bootPromise = ensureRemoteDaemon({
+        remoteProxyPort: proxyPort,
+        tunnelPort,
+        socketPath,
+        workerScriptPath,
+        idleTimeoutMs: 60_000,
+        pingIntervalMs: 0,
+        config: {
+          proxyAgentTerminal: false,
+          noProxy: [],
+          directDomains: ["127.0.0.1"],
+          proxyDomains: [],
+        },
+      });
+
+      // Early-buffered request with immediate FIN
+      const earlyPromise = sendHalfOpenRequest();
+      await bootPromise;
+
+      // Post-handover request with immediate FIN
+      const postPromise = sendHalfOpenRequest();
+
+      const [earlyResp, postResp] = await Promise.all([earlyPromise, postPromise]);
+      assert.ok(earlyResp.endsWith(responseBody), `Early half-open response truncated: len=${earlyResp.length}`);
+      assert.ok(postResp.endsWith(responseBody), `Post-handover half-open response truncated: len=${postResp.length}`);
+
+      const uds = await connectUdsClient(socketPath);
+      udsSock = uds.socket;
+      sendNdjson(uds.socket, { type: "SHUTDOWN", reason: "h4-done" });
+      await new Promise((r) => setTimeout(r, 150));
+    } finally {
+      udsSock?.destroy();
+      await closeServer(target);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("H3: extension-upgrade sends SHUTTING_DOWN, closes triggering socket, and shuts down without deadlock", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-h3-test-"));
+    const socketPath = join(dir, "h3.sock");
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+    });
+
+    let winOldSock: net.Socket | null = null;
+    let winNewSock: net.Socket | null = null;
+    try {
+      await daemon.start();
+      const winOld = await connectUdsClient(socketPath);
+      winOldSock = winOld.socket;
+      sendNdjson(winOld.socket, {
+        type: "HELLO",
+        windowId: "win-012",
+        pid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+        extensionVersion: "0.1.2",
+      });
+      await winOld.waitFor((m) => m.type === "WELCOME");
+
+      const shutdownPromise = new Promise<void>((resolve) => {
+        daemon.once("shutdown", () => resolve());
+      });
+
+      const winNew = await connectUdsClient(socketPath);
+      winNewSock = winNew.socket;
+      const winNewClose = new Promise<void>((resolve) => winNew.socket.once("close", resolve));
+      sendNdjson(winNew.socket, {
+        type: "HELLO",
+        windowId: "win-013",
+        pid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+        extensionVersion: "0.1.3",
+      });
+
+      const shutMsg = await winNew.waitFor((m) => m.type === "SHUTTING_DOWN");
+      assert.equal(shutMsg.type, "SHUTTING_DOWN");
+      assert.equal(shutMsg.reason, "extension-upgrade");
+      await Promise.all([shutdownPromise, winNewClose]);
+    } finally {
+      winOldSock?.destroy();
+      winNewSock?.destroy();
+      await daemon.shutdown("cleanup");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("H6, M8 & M9: rejects non-CONNECT https:// with 501, single-chunk oversize header with 431, and passes large body", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-m89-test-"));
+    const socketPath = join(dir, "m89.sock");
+    const target = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = `len:${Buffer.concat(chunks).length}`;
+        res.writeHead(200, { "Content-Length": Buffer.byteLength(body), Connection: "close" });
+        res.end(body);
+      });
+    });
+    const targetPort = await listen(target);
+
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+      config: {
+        proxyAgentTerminal: false,
+        noProxy: [],
+        directDomains: ["127.0.0.1"],
+        proxyDomains: [],
+      },
+    });
+
+    const sendRaw = (raw: Buffer): Promise<string> => {
+      return new Promise((resolve, reject) => {
+        const s = net.connect(daemon.proxyPort, "127.0.0.1");
+        const chunks: Buffer[] = [];
+        s.once("error", reject);
+        s.once("connect", () => s.write(raw));
+        s.on("data", (c: Buffer) => chunks.push(c));
+        s.once("end", () => resolve(Buffer.concat(chunks).toString("latin1")));
+      });
+    };
+
+    try {
+      await daemon.start();
+
+      // M9: non-CONNECT https:// -> 501 Not Implemented
+      const res501 = await sendRaw(
+        Buffer.from("GET https://example.com/secret HTTP/1.1\r\nHost: example.com\r\n\r\n", "latin1"),
+      );
+      assert.ok(res501.startsWith("HTTP/1.1 501 "), `Expected 501, got: ${res501.slice(0, 40)}`);
+
+      // M8: single-chunk oversize header (> 64 KiB) -> 431
+      const res431 = await sendRaw(
+        Buffer.from(`GET http://127.0.0.1:${targetPort}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: ${"A".repeat(70 * 1024)}\r\n\r\n`, "latin1"),
+      );
+      assert.ok(res431.startsWith("HTTP/1.1 431 "), `Expected 431, got: ${res431.slice(0, 40)}`);
+
+      // M8: valid small header + large 100 KiB body in SAME chunk -> 200 OK
+      const body100k = "B".repeat(100 * 1024);
+      const validReq =
+        `POST http://127.0.0.1:${targetPort}/upload HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${targetPort}\r\n` +
+        `Connection: close\r\n` +
+        `Content-Length: ${body100k.length}\r\n\r\n` +
+        body100k;
+      const res200 = await sendRaw(Buffer.from(validReq, "latin1"));
+      assert.ok(res200.startsWith("HTTP/1.1 200 "), `Expected 200, got: ${res200.slice(0, 40)}`);
+      assert.ok(res200.endsWith(`len:${body100k.length}`));
+    } finally {
+      await daemon.shutdown("test-done");
+      await closeServer(target);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("H7: reserves Boot Hold Queue slots for core IDE requests and rejects non-IDE overflow with 503", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-h7-test-"));
+    const socketPath = join(dir, "h7.sock");
+    const infra = await startTargetAndLocalHttpProxy();
+    const classifier = new ProcClassifier({ forceUnavailable: true });
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      classifier,
+      maxBootQueueSize: 4,
+      coreIdeReservedSlots: 2,
+      idleTimeoutMs: 60_000,
+      bootQueueTimeoutMs: 3_000,
+      pingIntervalMs: 0,
+      config: {
+        proxyAgentTerminal: true,
+        noProxy: [],
+        directDomains: [],
+        proxyDomains: ["core.ide.test"],
+      },
+    });
+    const worker = new LocalTunnelWorker({
+      localProxy: { host: "127.0.0.1", port: infra.localProxyPort, type: "http" },
+      pingIntervalMs: 0,
+    });
+
+    const getHost = (host: string, path: string): Promise<number> => {
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: "127.0.0.1", port: daemon.proxyPort, method: "GET", path: `http://${host}${path}`, headers: { Host: host } },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+    };
+
+    try {
+      await daemon.start();
+      // nonIdeCap = 4 - 2 = 2
+      const n1 = getHost("term.test", "/1");
+      const n2 = getHost("term.test", "/2");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(daemon.getStatusSnapshot().queuedBootRequests, 2);
+
+      // 3rd non-IDE request must fail FAST with 503
+      const n3Status = await getHost("term.test", "/3");
+      assert.equal(n3Status, 503);
+
+      // Core IDE requests can still use the 2 reserved slots (total 4)!
+      const c1 = getHost("core.ide.test", "/c1");
+      const c2 = getHost("core.ide.test", "/c2");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(daemon.getStatusSnapshot().queuedBootRequests, 4);
+
+      // 5th request exceeds total maxBootQueueSize=4 -> 503
+      const c3Status = await getHost("core.ide.test", "/c3");
+      assert.equal(c3Status, 503);
+
+      // Clean shutdown unblocks remaining 4 queued requests
+      await daemon.shutdown("h7-done");
+      assert.deepEqual(await Promise.all([n1, n2, c1, c2]), [503, 503, 503, 503]);
+    } finally {
+      worker.shutdown();
+      await daemon.shutdown("cleanup");
+      await infra.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("M11: bounds shutdown drain time with active sockets and does not unlink another daemon's UDS inode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-m11-test-"));
+    const socketPath = join(dir, "m11.sock");
+    const daemonA = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      shutdownDrainTimeoutMs: 120,
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+    });
+    const daemonB = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      shutdownDrainTimeoutMs: 120,
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+    });
+
+    let idleProxySock: net.Socket | null = null;
+    try {
+      await daemonA.start();
+      // Hold open an active proxy socket
+      idleProxySock = net.connect(daemonA.proxyPort, "127.0.0.1");
+      await new Promise<void>((resolve) => idleProxySock!.once("connect", resolve));
+
+      // Start daemonB on the SAME socketPath (replaces file with a new inode)
+      await daemonB.start();
+      assert.equal(existsSync(socketPath), true);
+
+      // Shutting down daemonA MUST finish promptly (~120ms) AND NOT unlink daemonB's socket!
+      const startMs = Date.now();
+      await daemonA.shutdown("m11-test");
+      const elapsedMs = Date.now() - startMs;
+      assert.ok(elapsedMs < 1_000, `Expected bounded shutdown drain, took ${elapsedMs}ms`);
+      assert.equal(existsSync(socketPath), true, "daemonA must NOT unlink daemonB's UDS socket");
+    } finally {
+      idleProxySock?.destroy();
+      await daemonA.shutdown("cleanup");
+      await daemonB.shutdown("cleanup");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.2.0: HTTP/1.1 Keep-Alive, plaintext mode='http' (never CONNECT :80), custom Connection hop-by-hop stripping", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-ka-test-"));
+    const socketPath = join(dir, "ka.sock");
+    const { MuxSession, verifyAuthToken, tokenFromHex } = await import("../packages/shared/src/index.ts");
+
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      classifier: new ProcClassifier({ forceUnavailable: true }),
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+      config: {
+        proxyAgentTerminal: true,
+        noProxy: [],
+        directDomains: [],
+        proxyDomains: ["*"],
+      },
+    });
+
+    const seenTargets: Array<{ mode: string; host: string; port: number; rawReq: string }> = [];
+    let clientSock: net.Socket | null = null;
+    let muxClient: InstanceType<typeof MuxSession> | null = null;
+
+    try {
+      await daemon.start();
+      const tokenHex = daemon.issueFreshAuthToken();
+      const tokenBuf = tokenFromHex(tokenHex);
+      assert.ok(verifyAuthToken(tokenBuf, tokenBuf));
+
+      const s = net.connect(daemon.tunnelPort, "127.0.0.1");
+      clientSock = s;
+      await new Promise<void>((resolve, reject) => {
+        s.once("connect", resolve);
+        s.once("error", reject);
+      });
+      const mux = new MuxSession(s, { role: "client", pingIntervalMs: 0 });
+      muxClient = mux;
+      mux.on("stream", (stream, target, accept) => {
+        accept();
+        let rawReq = "";
+        stream.on("data", (c: Buffer) => {
+          rawReq += c.toString("latin1");
+          if (rawReq.includes("\r\n\r\n")) {
+            seenTargets.push({ mode: target.mode, host: target.host, port: target.port, rawReq });
+            const body = `reply-${seenTargets.length}`;
+            stream.end(
+              `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+            );
+          }
+        });
+      });
+      await mux.authenticateClient(tokenBuf, 2_000);
+
+      // Send TWO sequential Keep-Alive HTTP/1.1 requests over ONE single TCP socket
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      const doReq = (path: string, headers: Record<string, string>): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              host: "127.0.0.1",
+              port: daemon.proxyPort,
+              agent,
+              method: "GET",
+              path: `http://plain.example.test${path}`,
+              headers: { Host: "plain.example.test", ...headers },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+      const r1 = await doReq("/first", {
+        Connection: "keep-alive, X-Custom-Hop",
+        "X-Custom-Hop": "must-strip",
+        "X-End-To-End": "must-keep",
+        "Proxy-Connection": "keep-alive",
+      });
+      const r2 = await doReq("/second", { "X-Seq": "2" });
+      agent.destroy();
+
+      assert.equal(r1, "reply-1");
+      assert.equal(r2, "reply-2");
+      assert.equal(seenTargets.length, 2);
+      // MUST use mode: "http" (NEVER CONNECT :80!)
+      assert.equal(seenTargets[0]?.mode, "http");
+      assert.equal(seenTargets[0]?.port, 80);
+      assert.ok(seenTargets[0]?.rawReq.startsWith("GET http://plain.example.test/first HTTP/1.1\r\n"));
+      // RFC 9110 hop-by-hop + custom Connection token stripped; end-to-end kept
+      const lower0 = (seenTargets[0]?.rawReq ?? "").toLowerCase();
+      assert.equal(lower0.includes("x-custom-hop:"), false, "Custom Connection hop-by-hop header must be stripped");
+      assert.equal(lower0.includes("proxy-connection:"), false, "Proxy-Connection must be stripped");
+      assert.ok(lower0.includes("x-end-to-end: must-keep"), "End-to-end header must be preserved");
+      assert.equal(seenTargets[1]?.mode, "http");
+    } finally {
+      muxClient?.destroy();
+      clientSock?.destroy();
+      await daemon.shutdown("ka-done");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.2.0: enforces maxPendingUnauthTunnelConnections without blocking valid authenticated tunnel", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-unauth-cap-"));
+    const socketPath = join(dir, "cap.sock");
+    const infra = await startTargetAndLocalHttpProxy();
+    const daemon = new RemoteProxyDaemon({
+      remoteProxyPort: 0,
+      tunnelPort: 0,
+      socketPath,
+      classifier: new ProcClassifier({ forceUnavailable: true }),
+      maxPendingUnauthTunnelConnections: 2,
+      authTimeoutMs: 5_000,
+      idleTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+      config: {
+        proxyAgentTerminal: true,
+        noProxy: [],
+        directDomains: [],
+        proxyDomains: ["*"],
+      },
+    });
+    const worker = new LocalTunnelWorker({
+      localProxy: { host: "127.0.0.1", port: infra.localProxyPort, type: "http" },
+      pingIntervalMs: 0,
+    });
+
+    const unauthSockets: net.Socket[] = [];
+    try {
+      await daemon.start();
+      const tokenHex = daemon.issueFreshAuthToken();
+
+      // Open 2 silent unauthenticated sockets (fills cap = 2)
+      for (let i = 0; i < 2; i += 1) {
+        const s = net.connect(daemon.tunnelPort, "127.0.0.1");
+        s.on("error", () => {});
+        unauthSockets.push(s);
+        await new Promise<void>((resolve) => s.once("connect", resolve));
+      }
+
+      // 3rd unauthenticated socket MUST be closed immediately!
+      const s3 = net.connect(daemon.tunnelPort, "127.0.0.1");
+      s3.on("error", () => {});
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Excess unauth socket was not rejected")), 1_000);
+        s3.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+
+      // Closing one unauth slot frees room for a valid authenticated tunnel
+      unauthSockets[0]!.destroy();
+      await new Promise((r) => setTimeout(r, 30));
+
+      await worker.connect({
+        tunnelUri: `http://127.0.0.1:${daemon.tunnelPort}`,
+        tokenHex,
+      });
+      assert.equal(worker.getStatus().state, "connected");
+      const ok = await sendProxyGet(daemon.proxyPort, infra.targetPort, "/after-cap");
+      assert.equal(ok.status, 200);
+      assert.equal(ok.body, "ok:/after-cap");
+    } finally {
+      for (const s of unauthSockets) s.destroy();
+      worker.shutdown();
+      await daemon.shutdown("cap-done");
+      await infra.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

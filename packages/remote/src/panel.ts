@@ -4,6 +4,7 @@ import {
   DEFAULT_CONFIG,
   resolveLocale,
   t,
+  validateRemotePorts,
   type DaemonRole,
   type DaemonStatusSnapshot,
   type FullDiagnosticsReport,
@@ -69,9 +70,9 @@ type WebviewInboundMessage =
   | { type: "toggleTerminalProxy"; enabled?: boolean }
   | { type: "setRoutingMode"; mode: RoutingMode }
   | { type: "setLogLevel"; level: LogLevel }
-  | { type: "saveLocalProxy"; config: LocalProxyConfig }
+  | { type: "saveLocalProxy"; requestId: string; config: LocalProxyConfig }
   | { type: "probeLocalProxy" }
-  | { type: "saveRemoteSettings"; settings: RemoteSettingsUpdate }
+  | { type: "saveRemoteSettings"; requestId: string; settings: RemoteSettingsUpdate }
   | { type: "runDiagnostics" }
   | { type: "copyReport" }
   | { type: "showRemoteLogs" }
@@ -125,6 +126,10 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
         query: typeof raw["query"] === "string" ? raw["query"] : undefined,
       };
     case "saveLocalProxy": {
+      const requestId =
+        typeof raw["requestId"] === "string" && raw["requestId"].length > 0
+          ? raw["requestId"]
+          : "local-save";
       const cfg = raw["config"];
       if (!isRecord(cfg)) return null;
       const proxyType: LocalProxyType | null =
@@ -134,9 +139,13 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
       if (!proxyType || host.length === 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
         return null;
       }
-      return { type, config: { type: proxyType, host, port } };
+      return { type, requestId, config: { type: proxyType, host, port } };
     }
     case "saveRemoteSettings": {
+      const requestId =
+        typeof raw["requestId"] === "string" && raw["requestId"].length > 0
+          ? raw["requestId"]
+          : "remote-save";
       const s = raw["settings"];
       if (!isRecord(s)) return null;
       const remoteProxyPort = Number(s["remoteProxyPort"]);
@@ -145,12 +154,7 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
       const bootQueueTimeoutMs = Number(s["bootQueueTimeoutMs"]);
       const autoConfigureHttpProxy = Boolean(s["autoConfigureHttpProxy"]);
       if (
-        !Number.isInteger(remoteProxyPort) ||
-        remoteProxyPort < 1024 ||
-        remoteProxyPort > 65535 ||
-        !Number.isInteger(tunnelPort) ||
-        tunnelPort < 1024 ||
-        tunnelPort > 65535 ||
+        validateRemotePorts(remoteProxyPort, tunnelPort) !== null ||
         !Number.isInteger(remoteIdleTimeoutMinutes) ||
         remoteIdleTimeoutMinutes < 1 ||
         remoteIdleTimeoutMinutes > 1440 ||
@@ -162,6 +166,7 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
       }
       return {
         type,
+        requestId,
         settings: {
           remoteProxyPort,
           tunnelPort,
@@ -354,6 +359,9 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
     toastInvalidRemote: isZh
       ? "远端参数无效（端口 1024–65535，空闲 1–1440 分钟，挂起 1000–60000 ms）"
       : "Invalid remote settings (ports 1024–65535, idle 1–1440 min, queue 1000–60000 ms)",
+    toastSamePorts: isZh
+      ? "远端代理端口与隧道端口不能相同"
+      : "Remote proxy port and tunnel port must be different",
   };
 
   const clientI18nJson = JSON.stringify(labels).replace(/</g, "\\u003c");
@@ -553,6 +561,10 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       font-size: 12px;
       font-weight: 500;
       transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
     }
     .btn-primary {
       background: var(--t-btn-primary);
@@ -1204,6 +1216,9 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
 
       let localFormDirty = false;
       let remoteFormDirty = false;
+      let pendingLocalSaveId = null;
+      let pendingRemoteSaveId = null;
+      let saveSeq = 0;
       let toastTimer = null;
 
       function $(id) {
@@ -1607,6 +1622,7 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         vscode.postMessage({ type: "toggleTerminalProxy", enabled: Boolean(e.target.checked) });
       });
       $("btn-save-local").addEventListener("click", () => {
+        if (pendingLocalSaveId !== null) return;
         const type = $("in-proxy-type").value;
         const host = $("in-proxy-host").value.trim();
         const port = Number($("in-proxy-port").value);
@@ -1614,8 +1630,11 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           showToast(I18N.toastInvalidLocal);
           return;
         }
-        localFormDirty = false;
-        vscode.postMessage({ type: "saveLocalProxy", config: { type, host, port } });
+        // L1: Keep localFormDirty intact until host confirms saveResult { ok: true }
+        const requestId = "local-" + (++saveSeq);
+        pendingLocalSaveId = requestId;
+        $("btn-save-local").disabled = true;
+        vscode.postMessage({ type: "saveLocalProxy", requestId, config: { type, host, port } });
       });
       $("in-log-level").addEventListener("change", (e) => {
         vscode.postMessage({ type: "setLogLevel", level: e.target.value });
@@ -1624,6 +1643,7 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       $("btn-open-local-log").addEventListener("click", () => vscode.postMessage({ type: "showLocalLogs" }));
 
       $("btn-save-remote").addEventListener("click", () => {
+        if (pendingRemoteSaveId !== null) return;
         const remoteProxyPort = Number($("in-remote-port").value);
         const tunnelPort = Number($("in-tunnel-port").value);
         const remoteIdleTimeoutMinutes = Number($("in-idle-min").value);
@@ -1638,9 +1658,18 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           showToast(I18N.toastInvalidRemote);
           return;
         }
-        remoteFormDirty = false;
+        // L2: Reject identical proxy and tunnel ports before saving
+        if (remoteProxyPort === tunnelPort) {
+          showToast(I18N.toastSamePorts);
+          return;
+        }
+        // L1: Keep remoteFormDirty intact until host confirms saveResult { ok: true }
+        const requestId = "remote-" + (++saveSeq);
+        pendingRemoteSaveId = requestId;
+        $("btn-save-remote").disabled = true;
         vscode.postMessage({
           type: "saveRemoteSettings",
+          requestId,
           settings: {
             remoteProxyPort,
             tunnelPort,
@@ -1666,6 +1695,26 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           render(msg.payload);
         } else if (msg.type === "toast" && typeof msg.message === "string") {
           showToast(msg.message);
+        } else if (msg.type === "saveResult") {
+          if (msg.target === "local" && (pendingLocalSaveId === null || msg.requestId === pendingLocalSaveId)) {
+            pendingLocalSaveId = null;
+            $("btn-save-local").disabled = false;
+            if (msg.ok) {
+              localFormDirty = false;
+            }
+            if (typeof msg.message === "string" && msg.message.length > 0) {
+              showToast(msg.message);
+            }
+          } else if (msg.target === "remote" && (pendingRemoteSaveId === null || msg.requestId === pendingRemoteSaveId)) {
+            pendingRemoteSaveId = null;
+            $("btn-save-remote").disabled = false;
+            if (msg.ok) {
+              remoteFormDirty = false;
+            }
+            if (typeof msg.message === "string" && msg.message.length > 0) {
+              showToast(msg.message);
+            }
+          }
         }
       });
 
@@ -1706,6 +1755,16 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
   const postToast = (message: string): void => {
     if (!disposed) {
       void panel.webview.postMessage({ type: "toast", message });
+    }
+  };
+  const postSaveResult = (
+    target: "local" | "remote",
+    requestId: string,
+    ok: boolean,
+    message: string,
+  ): void => {
+    if (!disposed) {
+      void panel.webview.postMessage({ type: "saveResult", target, requestId, ok, message });
     }
   };
 
@@ -1782,24 +1841,34 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
         });
         break;
       case "saveLocalProxy":
-        void bridge.onSaveLocalProxy(msg.config).then((probe) => {
-          const ep = `${msg.config.type}://${msg.config.host}:${msg.config.port}`;
-          if (probe?.ok) {
-            postToast(
-              isZh
-                ? `已保存本地代理 ${ep} 并探测可达${probe.latencyMs !== null ? `（${probe.latencyMs} ms）` : ""}`
-                : `Saved local proxy ${ep} (reachable${probe.latencyMs !== null ? `, ${probe.latencyMs} ms` : ""})`,
-            );
-          } else if (probe) {
-            postToast(
-              isZh
-                ? `已保存本地代理 ${ep}，但探测不可达${probe.error ? `：${probe.error}` : ""}`
-                : `Saved local proxy ${ep}, but probe failed${probe.error ? `: ${probe.error}` : ""}`,
-            );
-          } else {
-            postToast(isZh ? `已请求更新本地代理 ${ep}` : `Updated local proxy ${ep}`);
-          }
-        });
+        void bridge
+          .onSaveLocalProxy(msg.config)
+          .then(
+            (probe) => {
+              const ep = `${msg.config.type}://${msg.config.host}:${msg.config.port}`;
+              const text = probe?.ok
+                ? isZh
+                  ? `已保存本地代理 ${ep} 并探测可达${probe.latencyMs !== null ? `（${probe.latencyMs} ms）` : ""}`
+                  : `Saved local proxy ${ep} (reachable${probe.latencyMs !== null ? `, ${probe.latencyMs} ms` : ""})`
+                : probe
+                  ? isZh
+                    ? `已保存本地代理 ${ep}，但探测不可达${probe.error ? `：${probe.error}` : ""}`
+                    : `Saved local proxy ${ep}, but probe failed${probe.error ? `: ${probe.error}` : ""}`
+                  : isZh
+                    ? `已保存本地代理 ${ep}`
+                    : `Saved local proxy ${ep}`;
+              postSaveResult("local", msg.requestId, true, text);
+            },
+            (err: unknown) => {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              postSaveResult(
+                "local",
+                msg.requestId,
+                false,
+                isZh ? `保存本地代理失败：${errMsg}` : `Failed to save local proxy: ${errMsg}`,
+              );
+            },
+          );
         break;
       case "probeLocalProxy":
         void bridge.onProbeLocalProxy().then((probe) => {
@@ -1819,17 +1888,29 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
         });
         break;
       case "saveRemoteSettings":
-        void bridge.onSaveRemoteSettings(msg.settings).then((res) => {
-          postToast(
-            isZh
-              ? res.restarted
-                ? "已保存远端参数并重启守护进程重连"
-                : "已保存远端参数并同步至守护进程"
-              : res.restarted
-                ? "Remote settings saved; daemon restarted"
-                : "Remote settings saved and synced",
+        void bridge
+          .onSaveRemoteSettings(msg.settings)
+          .then(
+            (res) => {
+              const text = isZh
+                ? res.restarted
+                  ? "已保存远端参数并重启守护进程重连"
+                  : "已保存远端参数并同步至守护进程"
+                : res.restarted
+                  ? "Remote settings saved; daemon restarted"
+                  : "Remote settings saved and synced";
+              postSaveResult("remote", msg.requestId, true, text);
+            },
+            (err: unknown) => {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              postSaveResult(
+                "remote",
+                msg.requestId,
+                false,
+                isZh ? `保存远端参数失败：${errMsg}` : `Failed to save remote settings: ${errMsg}`,
+              );
+            },
           );
-        });
         break;
       case "runDiagnostics":
         void bridge.onRunDiagnostics().then((report) => {

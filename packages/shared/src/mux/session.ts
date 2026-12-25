@@ -22,6 +22,7 @@ import {
   MUX_MAX_PAYLOAD_SIZE,
   MuxOpenError,
   MuxProtocolError,
+  MuxResetError,
   type MuxFrame,
   type OpenTarget,
 } from "./protocol.ts";
@@ -49,7 +50,7 @@ export interface MuxSessionOptions {
   openTimeoutMs?: number;
 }
 
-export type StreamAcceptFn = () => void;
+export type StreamAcceptFn = () => boolean;
 export type StreamRejectFn = (code: string, message: string) => void;
 export type TokenValidator = (token: Buffer) => boolean | Promise<boolean>;
 
@@ -69,6 +70,18 @@ interface PendingOpen {
   resolve: (stream: MuxStream) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface DeferredOpenResolution {
+  streamId: number;
+  stream: MuxStream;
+  resolve: (stream: MuxStream) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingAccept {
+  stream: MuxStream;
+  cancel: (err: Error) => void;
 }
 
 interface PendingAuth {
@@ -106,6 +119,8 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
   private nextStreamId: number;
   private readonly streams = new Map<number, MuxStream>();
   private readonly pendingOpens = new Map<number, PendingOpen>();
+  private readonly pendingAccepts = new Map<number, PendingAccept>();
+  private batchOpenResolutions: DeferredOpenResolution[] | null = null;
   private readonly drainWaiters: Array<(err?: Error | null) => void> = [];
   private readonly streamController: MuxStreamController;
 
@@ -121,6 +136,7 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
   private readonly onSocketDataBound: (chunk: Buffer) => void;
   private readonly onSocketDrainBound: () => void;
+  private readonly onSocketEndBound: () => void;
   private readonly onSocketCloseBound: () => void;
   private readonly onSocketErrorBound: (err: Error) => void;
 
@@ -169,6 +185,8 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
     this.onSocketDataBound = (chunk: Buffer) => this.handleSocketData(chunk);
     this.onSocketDrainBound = () => this.flushDrainWaiters(null);
+    this.onSocketEndBound = () =>
+      this.destroy(new Error("Underlying tunnel socket ended (EOF)"));
     this.onSocketCloseBound = () => this.teardown(new Error("Underlying tunnel socket closed"));
     this.onSocketErrorBound = (err: Error) => {
       this.emitErrorIfObserved(err);
@@ -177,6 +195,7 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
     this.socket.on("data", this.onSocketDataBound);
     this.socket.on("drain", this.onSocketDrainBound);
+    this.socket.on("end", this.onSocketEndBound);
     this.socket.on("close", this.onSocketCloseBound);
     this.socket.on("error", this.onSocketErrorBound);
   }
@@ -459,11 +478,34 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
       return;
     }
 
-    for (const frame of frames) {
-      if (this.closed) {
-        return;
+    const deferredOpens: DeferredOpenResolution[] = [];
+    const previousBatch = this.batchOpenResolutions;
+    this.batchOpenResolutions = deferredOpens;
+    try {
+      for (const frame of frames) {
+        if (this.closed) {
+          break;
+        }
+        this.dispatchFrame(frame);
       }
-      this.dispatchFrame(frame);
+    } finally {
+      this.batchOpenResolutions = previousBatch;
+      for (const item of deferredOpens) {
+        const deadErr =
+          item.stream.capturedEarlyError ??
+          (item.stream.errored instanceof Error ? item.stream.errored : null);
+        if (
+          this.closed ||
+          item.stream.destroyed ||
+          deadErr !== null ||
+          !this.streams.has(item.streamId)
+        ) {
+          this.streams.delete(item.streamId);
+          item.reject(deadErr ?? new MuxResetError("Stream reset before open completed"));
+        } else {
+          item.resolve(item.stream);
+        }
+      }
     }
   }
 
@@ -610,7 +652,7 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
   private handleOpenFrame(frame: MuxFrame): void {
     const streamId = frame.streamId;
-    if (streamId === 0 || this.streams.has(streamId)) {
+    if (streamId === 0 || this.streams.has(streamId) || this.pendingAccepts.has(streamId)) {
       this.writeFrame(
         encodeFrame(
           FrameType.OPEN_ERR,
@@ -646,23 +688,38 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
     const stream = this.createStream(streamId);
     let settled = false;
 
-    const accept: StreamAcceptFn = () => {
-      if (settled || this.closed) {
+    const cancel = (err: Error): void => {
+      if (settled) {
         return;
       }
       settled = true;
+      this.pendingAccepts.delete(streamId);
+      stream.handleSessionClosed(err);
+    };
+
+    this.pendingAccepts.set(streamId, { stream, cancel });
+
+    const accept: StreamAcceptFn = () => {
+      if (settled || this.closed || !this.pendingAccepts.has(streamId)) {
+        return false;
+      }
+      settled = true;
+      this.pendingAccepts.delete(streamId);
       this.streams.set(streamId, stream);
       this.writeFrame(encodeFrame(FrameType.OPEN_OK, streamId));
+      return true;
     };
 
     const reject: StreamRejectFn = (code: string, message: string) => {
-      if (settled || this.closed) {
+      if (settled || this.closed || !this.pendingAccepts.has(streamId)) {
         return;
       }
       settled = true;
+      this.pendingAccepts.delete(streamId);
       this.writeFrame(
         encodeFrame(FrameType.OPEN_ERR, streamId, encodeErrorPayload(code, message)),
       );
+      stream.handleSessionClosed(new MuxOpenError(code, message || code));
     };
 
     this.emit("stream", stream, target, accept, reject);
@@ -685,7 +742,16 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
     const stream = this.createStream(frame.streamId);
     this.streams.set(frame.streamId, stream);
-    pending.resolve(stream);
+    if (this.batchOpenResolutions !== null) {
+      this.batchOpenResolutions.push({
+        streamId: frame.streamId,
+        stream,
+        resolve: pending.resolve,
+        reject: pending.reject,
+      });
+    } else {
+      pending.resolve(stream);
+    }
   }
 
   private handleOpenErrFrame(frame: MuxFrame): void {
@@ -742,6 +808,13 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
       if (pending.timer) clearTimeout(pending.timer);
       const { code, message } = decodeErrorPayload(frame.payload);
       pending.reject(new MuxOpenError(code, message || "Stream reset before open"));
+      return;
+    }
+
+    const pendingAccept = this.pendingAccepts.get(frame.streamId);
+    if (pendingAccept) {
+      const { message } = decodeErrorPayload(frame.payload);
+      pendingAccept.cancel(new MuxResetError(message || "Stream reset before accept"));
       return;
     }
 
@@ -824,6 +897,7 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
 
     this.socket.off("data", this.onSocketDataBound);
     this.socket.off("drain", this.onSocketDrainBound);
+    this.socket.off("end", this.onSocketEndBound);
     this.socket.off("close", this.onSocketCloseBound);
     this.socket.off("error", this.onSocketErrorBound);
 
@@ -836,6 +910,12 @@ export class MuxSession extends EventEmitter<MuxSessionEventMap> {
       pending.reject(new MuxOpenError("SESSION_CLOSED", err.message));
     }
     this.pendingOpens.clear();
+
+    const pendingAcceptList = [...this.pendingAccepts.values()];
+    this.pendingAccepts.clear();
+    for (const entry of pendingAcceptList) {
+      entry.cancel(err);
+    }
 
     const openStreams = [...this.streams.values()];
     this.streams.clear();

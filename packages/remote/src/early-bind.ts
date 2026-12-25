@@ -50,6 +50,8 @@ export type WorkerToParentTakeoverMessage =
   | { type: "TAKEOVER_ACK"; pid: number; adoptedSockets: number }
   | { type: "WORKER_ERROR"; message: string };
 
+export const DEFAULT_MAX_EARLY_SOCKETS = 128;
+
 export interface EnsureRemoteDaemonOptions {
   remoteProxyPort?: number;
   tunnelPort?: number;
@@ -58,6 +60,7 @@ export interface EnsureRemoteDaemonOptions {
   workerScriptPath?: string;
   probeTimeoutMs?: number;
   handoverTimeoutMs?: number;
+  maxEarlySockets?: number;
   idleTimeoutMs?: number;
   standbyGraceMs?: number;
   bootQueueTimeoutMs?: number;
@@ -186,6 +189,7 @@ function startEarlyBindAndFork(
 ): Promise<EnsureRemoteDaemonResult> {
   const probeTimeoutMs = options.probeTimeoutMs ?? 150;
   const handoverTimeoutMs = options.handoverTimeoutMs ?? 5_000;
+  const maxEarlySockets = Math.max(1, options.maxEarlySockets ?? DEFAULT_MAX_EARLY_SOCKETS);
   const workerScriptPath = options.workerScriptPath ?? resolveDefaultWorkerScriptPath();
 
   // SYNCHRONOUS early bind (0-await): create paused server and call .listen() immediately!
@@ -201,6 +205,10 @@ function startEarlyBindAndFork(
   });
 
   const onConnection = (socket: net.Socket): void => {
+    if (earlySockets.length >= maxEarlySockets) {
+      socket.destroy();
+      return;
+    }
     socket.pause();
     const entry = {
       socket,

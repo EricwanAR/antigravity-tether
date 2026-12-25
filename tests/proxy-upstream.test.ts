@@ -7,8 +7,12 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LocalTunnelWorker } from "../packages/local/src/worker/local-tunnel-worker.ts";
 import {
+  connectViaHttpProxy,
   connectViaSocks5Proxy,
+  createHttpAbsoluteToOriginTransform,
+  isLocalProxyUnreachableError,
   probeLocalProxy,
+  UpstreamConnectError,
 } from "../packages/local/src/worker/upstream.ts";
 import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-worker.ts";
 import { ProcClassifier } from "../packages/remote/src/worker/proc-classifier.ts";
@@ -666,6 +670,190 @@ describe("proxy upstream routing (HTTP & SOCKS5)", () => {
     } finally {
       await env.cleanup();
       await Promise.all([closeServer(echo.server), closeServer(selectiveProxy)]);
+    }
+  });
+
+  it("M8: rejects single-chunk oversize HTTP CONNECT response headers and preserves 32 KiB trailing payload", async () => {
+    const oversizeProxy = net.createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", () => {
+        sock.write(`HTTP/1.1 200 Connection Established\r\nX-Pad: ${"A".repeat(20 * 1024)}\r\n\r\n`);
+      });
+    });
+    const oversizePort = await listen(oversizeProxy);
+
+    const trailingPayload = Buffer.alloc(32 * 1024, 0x5a);
+    const trailingProxy = net.createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", () => {
+        const header = Buffer.from("HTTP/1.1 200 Connection Established\r\n\r\n", "latin1");
+        sock.write(Buffer.concat([header, trailingPayload]));
+      });
+    });
+    const trailingPort = await listen(trailingProxy);
+
+    try {
+      await assert.rejects(
+        () =>
+          connectViaHttpProxy(
+            { host: "127.0.0.1", port: oversizePort, type: "http" },
+            { mode: "connect", host: "example.com", port: 443 },
+          ),
+        (err: unknown) => err instanceof UpstreamConnectError && err.code === "HTTP_PROXY_HEADER_TOO_LARGE",
+      );
+
+      const conn = await connectViaHttpProxy(
+        { host: "127.0.0.1", port: trailingPort, type: "http" },
+        { mode: "connect", host: "example.com", port: 443 },
+      );
+      assert.deepEqual(conn.initialData, trailingPayload);
+      conn.socket.destroy();
+    } finally {
+      await Promise.all([closeServer(oversizeProxy), closeServer(trailingProxy)]);
+    }
+  });
+
+  it("H5 & M10: destroys orphan upstream sockets after reconnect and ignores stale proxy revision errors", async () => {
+    const echo = await startBinaryEchoServer();
+    // Delayed proxy that waits before sending 200 Connection Established
+    const pendingSockets: net.Socket[] = [];
+    let releaseDelay: (() => void) | null = null;
+    const delayedProxy = net.createServer((sock) => {
+      sock.on("error", () => {});
+      pendingSockets.push(sock);
+      sock.once("data", () => {
+        if (releaseDelay) {
+          sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          sock.pipe(sock);
+        }
+      });
+    });
+    const delayedPort = await listen(delayedProxy);
+
+    const env = await setupDaemonAndWorker({
+      localProxy: { host: "127.0.0.1", port: delayedPort, type: "http" },
+      reconnectBaseDelayMs: 40,
+    });
+
+    const reasons: Array<string | undefined> = [];
+    env.worker.on("stateChanged", (_state, _status, reason) => {
+      reasons.push(reason);
+    });
+
+    try {
+      // Fire CONNECT through tunnel -> blocks in connectUpstream on delayedProxy
+      const reqPromise = sendProxyConnectAndEcho(
+        env.daemon.proxyPort,
+        "127.0.0.1",
+        echo.port,
+        Buffer.from("orphan-test"),
+      ).catch(() => null);
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Change local proxy config to a closed port (bumps proxyConfigRevision & resets proxyMarkedUnreachable)
+      const unused = net.createServer();
+      const deadPort = await listen(unused);
+      await closeServer(unused);
+      env.worker.updateLocalProxy({ host: "127.0.0.1", port: deadPort, type: "http" });
+
+      // Drop old tunnel session so old handleIncomingStream becomes stale
+      const rawDaemon = env.daemon as unknown as { tunnelSession?: { destroy: () => void } };
+      rawDaemon.tunnelSession?.destroy();
+
+      // Release delayed proxy response -> orphan MUST be destroyed, activeStreams MUST stay 0, no stale unreachable event!
+      releaseDelay = () => {};
+      for (const s of pendingSockets) {
+        if (!s.destroyed) {
+          s.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        }
+      }
+
+      await reqPromise;
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(env.worker.getStatus().activeStreams, 0);
+      assert.equal(reasons.includes("localProxyUnreachable"), false);
+    } finally {
+      for (const s of pendingSockets) s.destroy();
+      await env.cleanup();
+      await Promise.all([closeServer(echo.server), closeServer(delayedProxy)]);
+    }
+  });
+
+  it("v0.2.0: distinguishes SOCKS5 per-target rejection from proxy unreachable and rewrites HTTP/1.1 requests", async () => {
+    // 1. Mock SOCKS5 server rejecting CONNECT target with 0x05 (connection refused)
+    const rejectTargetSocks = net.createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", () => {
+        sock.write(Buffer.from([0x05, 0x00])); // NO AUTH accepted
+        sock.once("data", () => {
+          sock.write(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        });
+      });
+    });
+    const rejectPort = await listen(rejectTargetSocks);
+
+    // 2. Non-SOCKS5 / bad greeting server -> MUST be classified as localProxyUnreachable = true
+    const badGreetingSocks = net.createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", () => {
+        sock.write(Buffer.from([0x04, 0x00])); // wrong version
+      });
+    });
+    const badPort = await listen(badGreetingSocks);
+
+    try {
+      let targetErr: unknown;
+      try {
+        await connectViaSocks5Proxy(
+          { host: "127.0.0.1", port: rejectPort, type: "socks5" },
+          { mode: "connect", host: "refused.example.test", port: 443 },
+        );
+      } catch (err) {
+        targetErr = err;
+      }
+      assert.ok(targetErr instanceof UpstreamConnectError);
+      assert.equal(isLocalProxyUnreachableError(targetErr), false, "Per-target SOCKS5 rejection must NOT mark local proxy unreachable");
+
+      let greetingErr: unknown;
+      try {
+        await connectViaSocks5Proxy(
+          { host: "127.0.0.1", port: badPort, type: "socks5" },
+          { mode: "connect", host: "example.test", port: 443 },
+        );
+      } catch (err) {
+        greetingErr = err;
+      }
+      assert.ok(greetingErr instanceof UpstreamConnectError);
+      assert.equal(isLocalProxyUnreachableError(greetingErr), true, "Bad SOCKS5 greeting MUST mark local proxy unreachable");
+
+      // 3. Transform rewrites absolute-form to origin-form and strips Proxy-Connection
+      const transform = createHttpAbsoluteToOriginTransform();
+      const rewrittenPromise = new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        transform.on("data", (c: Buffer) => chunks.push(c));
+        transform.once("end", () => resolve(Buffer.concat(chunks).toString("latin1")));
+        transform.once("error", reject);
+      });
+      transform.end(
+        "GET http://example.com/path?x=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nX-Keep: yes\r\n\r\n",
+      );
+      const rewritten = await rewrittenPromise;
+      assert.ok(rewritten.startsWith("GET /path?x=1 HTTP/1.1\r\n"));
+      assert.equal(rewritten.toLowerCase().includes("proxy-connection:"), false);
+      assert.ok(rewritten.includes("X-Keep: yes"));
+
+      // 4. Rejects non-CONNECT https:// URI (M9)
+      const httpsTransform = createHttpAbsoluteToOriginTransform();
+      const httpsErrPromise = new Promise<Error>((resolve) => {
+        httpsTransform.once("error", resolve);
+      });
+      httpsTransform.write("GET https://example.com/secret HTTP/1.1\r\nHost: example.com\r\n\r\n");
+      const httpsErr = await httpsErrPromise;
+      assert.ok(httpsErr instanceof UpstreamConnectError);
+      assert.equal(httpsErr.code, "UNSUPPORTED_HTTPS_PROXY_REQUEST");
+    } finally {
+      await Promise.all([closeServer(rejectTargetSocks), closeServer(badGreetingSocks)]);
     }
   });
 });

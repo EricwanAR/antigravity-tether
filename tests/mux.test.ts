@@ -797,9 +797,25 @@ describe("shared utilities: version, domain, uri, and ipc/protocol", () => {
     assert.equal(matchDomainPattern("172.32.0.1", "172.16.0.0/12"), false);
     assert.equal(matchDomainPattern("192.168.1.99:8443", "192.168.0.0/16"), true);
 
+    // v0.2.0 node:net BlockList: IPv6 CIDRs, bracketed IPv6, canonical equivalence, IPv4-mapped IPv6, invalid CIDRs
+    assert.equal(matchDomainPattern("[::1]:8080", "::1/128"), true);
+    assert.equal(matchDomainPattern("0:0:0:0:0:0:0:1", "::1"), true);
+    assert.equal(matchDomainPattern("fd12:3456:789a::1", "fc00::/7"), true);
+    assert.equal(matchDomainPattern("fe80::1", "fe80::/10"), true);
+    assert.equal(matchDomainPattern("2001:db8::42", "[2001:db8::]/32"), true);
+    assert.equal(matchDomainPattern("2001:db9::1", "2001:db8::/32"), false);
+    assert.equal(matchDomainPattern("::ffff:10.1.2.3", "10.0.0.0/8"), true);
+    assert.equal(matchDomainPattern("[::ffff:192.168.1.5]:443", "192.168.0.0/16"), true);
+    assert.equal(matchDomainPattern("10.0.0.1", "10.0.0.0/33"), false);
+    assert.equal(matchDomainPattern("2001:db8::1", "2001:db8::/129"), false);
+    assert.equal(matchDomainPattern("not-an-ip", "10.0.0.0/8"), false);
+    assert.equal(matchDomainPattern("10.0.0.1", "10.0.0.0/8/16"), false);
+
     assert.equal(shouldBypassProxy("localhost"), true);
     assert.equal(shouldBypassProxy("127.0.0.1"), true);
     assert.equal(shouldBypassProxy("[::1]"), true);
+    assert.equal(shouldBypassProxy("fd00::1", ["fc00::/7"]), true);
+    assert.equal(shouldBypassProxy("::ffff:10.2.3.4"), true);
     assert.equal(shouldBypassProxy("internal.local"), true);
     assert.equal(shouldBypassProxy("api.openai.com"), false);
     assert.equal(matchesAnyPattern("foo.googleapis.com", ["*.googleapis.com"]), true);
@@ -881,5 +897,163 @@ describe("shared utilities: version, domain, uri, and ipc/protocol", () => {
     await sendNdjsonAsync(pt, { b: "你好" });
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(collected, [{ a: 1 }, { b: "你好" }]);
+  });
+});
+
+describe("v0.1.3 mux hardening (C1, H5, M1)", () => {
+  it("C1: rejects openStream cleanly on coalesced OPEN_OK + RST without uncaught error and preserves OPEN_OK + DATA", async () => {
+    const server = net.createServer();
+    const serverSocketPromise = new Promise<net.Socket>((resolve) => {
+      server.once("connection", resolve);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    const clientSocket = net.createConnection({ host: "127.0.0.1", port: addr.port });
+    await new Promise<void>((resolve, reject) => {
+      clientSocket.once("connect", () => resolve());
+      clientSocket.once("error", reject);
+    });
+    const serverSocket = await serverSocketPromise;
+
+    const client = new MuxSession(clientSocket, { role: "client", pingIntervalMs: 0 });
+    const serverDecoder = new FrameDecoder();
+
+    try {
+      serverSocket.on("data", (chunk: Buffer) => {
+        for (const frame of serverDecoder.push(chunk)) {
+          if (frame.type === FrameType.OPEN && frame.streamId === 1) {
+            // Coalesced OPEN_OK + RST in ONE single TCP write!
+            const coalesced = Buffer.concat([
+              encodeFrame(FrameType.OPEN_OK, frame.streamId),
+              encodeFrame(FrameType.RST, frame.streamId, encodeErrorPayload("RST", "instant-abort")),
+            ]);
+            serverSocket.write(coalesced);
+          } else if (frame.type === FrameType.OPEN && frame.streamId === 3) {
+            // Coalesced OPEN_OK + DATA + FIN in ONE single TCP write!
+            const coalesced = Buffer.concat([
+              encodeFrame(FrameType.OPEN_OK, frame.streamId),
+              encodeFrame(FrameType.DATA, frame.streamId, Buffer.from("coalesced-ok")),
+              encodeFrame(FrameType.FIN, frame.streamId),
+            ]);
+            serverSocket.write(coalesced);
+          }
+        }
+      });
+
+      await assert.rejects(
+        () => client.openStream({ mode: "connect", host: "rst.test", port: 443 }),
+        (err: unknown) => err instanceof MuxResetError && err.reason === "instant-abort",
+      );
+      assert.equal(client.activeStreamCount, 0);
+      assert.equal(client.isClosed, false);
+
+      // Session stays completely healthy: next coalesced OPEN_OK + DATA + FIN succeeds!
+      const s2 = await client.openStream({ mode: "connect", host: "ok.test", port: 443 });
+      const data = await readAll(s2);
+      assert.equal(data.toString("utf8"), "coalesced-ok");
+      s2.end();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(client.activeStreamCount, 0);
+    } finally {
+      client.destroy();
+      serverSocket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("H5: tracks pendingAccepts, rejects duplicate streamIds, cancels on RST, and returns false from stale accept()", async () => {
+    const pair = await createTcpSessionPair();
+    try {
+      const token = generateAuthToken();
+      await Promise.all([
+        pair.serverSession.authenticateServer((c) => verifyAuthToken(token, c), 2_000),
+        pair.client.authenticateClient(token, 2_000),
+      ]);
+
+      let savedAccept!: () => boolean;
+      let streamArrived!: () => void;
+      const arrivedPromise = new Promise<void>((resolve) => {
+        streamArrived = resolve;
+      });
+      pair.serverSession.once("stream", (_stream, _target, accept) => {
+        savedAccept = accept;
+        streamArrived();
+      });
+
+      // Open streamId 1 manually without accepting yet
+      pair.clientSocket.write(
+        encodeFrame(FrameType.OPEN, 1, encodeOpenPayload({ mode: "connect", host: "dup.local", port: 80 })),
+      );
+      await arrivedPromise;
+
+      // Duplicate OPEN on same streamId while still in pendingAccepts must be rejected with OPEN_ERR
+      const dupErrPromise = new Promise<boolean>((resolve) => {
+        const origData = (chunk: Buffer): void => {
+          // Wait for OPEN_ERR frame on raw socket
+          if (chunk.includes(Buffer.from("INVALID_STREAM_ID"))) {
+            pair.clientSocket.off("data", origData);
+            resolve(true);
+          }
+        };
+        pair.clientSocket.on("data", origData);
+        setTimeout(() => resolve(false), 1_000);
+      });
+      pair.clientSocket.write(
+        encodeFrame(FrameType.OPEN, 1, encodeOpenPayload({ mode: "connect", host: "dup.local", port: 80 })),
+      );
+      assert.equal(await dupErrPromise, true, "Duplicate pendingAccept streamId must return OPEN_ERR");
+
+      // Send RST while unaccepted -> delayed accept() MUST return false!
+      pair.clientSocket.write(encodeFrame(FrameType.RST, 1, encodeErrorPayload("RST", "client-cancelled")));
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(savedAccept(), false, "accept() after RST cancellation must return false");
+      assert.equal(pair.serverSession.activeStreamCount, 0);
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("M1: closes MuxSession immediately when allowHalfOpen main TCP socket receives FIN ('end')", async () => {
+    const server = net.createServer({ allowHalfOpen: true });
+    const serverSocketPromise = new Promise<net.Socket>((resolve) => {
+      server.once("connection", resolve);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    const clientSocket = net.createConnection({ host: "127.0.0.1", port: addr.port, allowHalfOpen: true });
+    await new Promise<void>((resolve) => clientSocket.once("connect", resolve));
+    const serverSocket = await serverSocketPromise;
+
+    const serverSession = new MuxSession(serverSocket, {
+      role: "server",
+      pingIntervalMs: 60_000,
+      pingTimeoutMs: 60_000,
+    });
+    serverSession.on("error", () => {});
+
+    try {
+      const closedPromise = waitForEvent(serverSession, "close", 1_000);
+      // Client sends TCP FIN (half-close) on the main tunnel socket
+      clientSocket.end();
+      await closedPromise;
+      assert.equal(serverSession.isClosed, true);
+    } finally {
+      serverSession.destroy();
+      clientSocket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

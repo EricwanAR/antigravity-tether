@@ -26,6 +26,7 @@ import {
   PROTOCOL_VERSION,
   sendNdjson,
   tokenToHex,
+  validateRemotePorts,
   verifyAuthToken,
   type DaemonStatusSnapshot,
   type DaemonToRemoteExtMessage,
@@ -43,8 +44,9 @@ import type {
   WorkerToParentTakeoverMessage,
 } from "../early-bind.ts";
 import {
-  handleHttpProxySocket,
+  createHttpProxyServer,
   TunnelUnavailableError,
+  type HttpProxyBridge,
   type RouteDecisionDetail,
   type TrafficBucketKey,
 } from "./http-proxy.ts";
@@ -62,6 +64,12 @@ export type IncomingRemoteExtMessage =
   | ExtendedRemoteHelloMessage
   | Exclude<RemoteExtToDaemonMessage, { type: "HELLO" }>;
 
+export const DEFAULT_MAX_BOOT_QUEUE_SIZE = 256;
+export const DEFAULT_CORE_IDE_RESERVED_SLOTS = 64;
+export const DEFAULT_BOOT_QUEUE_FLUSH_BATCH_SIZE = 16;
+export const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 1_500;
+export const DEFAULT_MAX_PENDING_UNAUTH_TUNNEL_CONNECTIONS = 8;
+
 export interface RemoteProxyDaemonOptions {
   remoteProxyPort?: number;
   tunnelPort?: number;
@@ -72,6 +80,12 @@ export interface RemoteProxyDaemonOptions {
   idleTimeoutMs?: number;
   standbyGraceMs?: number;
   bootQueueTimeoutMs?: number;
+  maxBootQueueSize?: number;
+  coreIdeReservedSlots?: number;
+  bootQueueFlushBatchSize?: number;
+  shutdownDrainTimeoutMs?: number;
+  /** Maximum concurrent unauthenticated connections allowed on the reverse tunnel port (default 8). */
+  maxPendingUnauthTunnelConnections?: number;
   pingIntervalMs?: number;
   pingTimeoutMs?: number;
   authTimeoutMs?: number;
@@ -181,6 +195,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private readonly explicitSocketPath: boolean;
   private readonly explicitLogFilePath: boolean;
   private readonly logMaxBytes: number;
+  private readonly maxBootQueueSize: number;
+  private readonly coreIdeReservedSlots: number;
+  private readonly bootQueueFlushBatchSize: number;
+  private readonly shutdownDrainTimeoutMs: number;
+  private readonly maxPendingUnauthTunnelConnections: number;
   private idleTimeoutMsOverride: number | undefined;
   private standbyGraceMs: number;
   private pingIntervalMs: number;
@@ -190,6 +209,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private readonly onExit?: (code: number, reason: string) => void;
 
   private readonly classifier: ProcClassifier;
+  private readonly httpProxy: HttpProxyBridge;
   private logger: DaemonLogger;
   private config: RemoteRuntimeConfig;
   private readonly startedAt = Date.now();
@@ -197,10 +217,15 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private proxyServer: net.Server | null = null;
   private tunnelServer: net.Server | null = null;
   private udsServer: net.Server | null = null;
+  private ownedSocketIno: number | null = null;
 
   private actualProxyPort: number;
   private actualTunnelPort: number;
 
+  private readonly acceptedUdsSockets = new Set<net.Socket>();
+  private readonly activeProxySockets = new Set<net.Socket>();
+  private readonly pendingUnauthTunnelSockets = new Set<net.Socket>();
+  private lastUnauthCapWarnAt = 0;
   private readonly windows = new Map<string, WindowClient>();
   private readonly statsSubscribers = new Set<string>();
   private readonly knownExtensionPaths = new Set<string>();
@@ -216,8 +241,9 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private lastTunnelConnectedAt: number | null = null;
   private lastTunnelError: string | null = null;
 
-  private readonly bootQueue: BootQueueEntry[] = [];
+  private readonly bootQueue = new Set<BootQueueEntry>();
   private allWindowsDisconnectedAt: number | null = null;
+  private proxyDrainResolvers: Array<() => void> = [];
 
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private uninstallTimer: ReturnType<typeof setInterval> | null = null;
@@ -239,6 +265,23 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       options.socketPath ?? getDaemonSocketPath(getEffectiveUid(), this.actualProxyPort);
     this.explicitLogFilePath = options.logFilePath !== undefined;
     this.logMaxBytes = options.logMaxBytes ?? DEFAULT_DAEMON_LOG_MAX_BYTES;
+    this.maxBootQueueSize = Math.max(1, options.maxBootQueueSize ?? DEFAULT_MAX_BOOT_QUEUE_SIZE);
+    this.coreIdeReservedSlots = Math.min(
+      this.maxBootQueueSize,
+      Math.max(0, options.coreIdeReservedSlots ?? DEFAULT_CORE_IDE_RESERVED_SLOTS),
+    );
+    this.bootQueueFlushBatchSize = Math.max(
+      1,
+      options.bootQueueFlushBatchSize ?? DEFAULT_BOOT_QUEUE_FLUSH_BATCH_SIZE,
+    );
+    this.shutdownDrainTimeoutMs = Math.max(
+      0,
+      options.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+    );
+    this.maxPendingUnauthTunnelConnections = Math.max(
+      1,
+      options.maxPendingUnauthTunnelConnections ?? DEFAULT_MAX_PENDING_UNAUTH_TUNNEL_CONNECTIONS,
+    );
     this.idleTimeoutMsOverride = options.idleTimeoutMs;
     this.standbyGraceMs = options.standbyGraceMs ?? DEFAULT_STANDBY_GRACE_MS;
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
@@ -259,6 +302,34 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     const initialLogPath =
       options.logFilePath ?? getDaemonLogPath(getEffectiveUid(), this.actualProxyPort);
     this.logger = this.createLogger(initialLogPath, this.config.logLevel ?? DEFAULT_LOG_LEVEL);
+
+    this.httpProxy = createHttpProxyServer({
+      getConfig: () => this.config,
+      getClassifierMode: () => this.classifier.getMode(),
+      classify: (sock) =>
+        this.classifier.classifyConnection({
+          remoteAddress: sock.remoteAddress,
+          remotePort: sock.remotePort,
+          localAddress: sock.localAddress,
+          localPort: sock.localPort,
+        }),
+      classifyDetailed: (sock) =>
+        this.classifier.classifyConnectionDetailed({
+          remoteAddress: sock.remoteAddress,
+          remotePort: sock.remotePort,
+          localAddress: sock.localAddress,
+          localPort: sock.localPort,
+        }),
+      isDebugRouteLogEnabled: () => this.logger.isLevelEnabled("debug"),
+      onRouteDecision: (detail) => {
+        this.logger.debug(this.formatRouteDecisionLog(detail));
+      },
+      acquireTunnel: (isCoreIde, sock) => this.acquireTunnel(isCoreIde, sock),
+      onConnectionStart: (bucket) => this.recordConnectionStart(bucket),
+      onConnectionEnd: (bucket) => this.recordConnectionEnd(bucket),
+      onBytesUp: (bucket, bytes) => this.recordBytesUp(bucket, bytes),
+      onBytesDown: (bucket, bytes) => this.recordBytesDown(bucket, bytes),
+    });
   }
 
   get proxyPort(): number {
@@ -283,6 +354,13 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
 
   get isStopped(): boolean {
     return this.stopping;
+  }
+
+  /**
+   * Synchronously flushes any queued daemon log entries to disk.
+   */
+  flushLogsSync(): void {
+    this.logger.flushSync();
   }
 
   private createLogger(logPath: string, level: LogLevel): DaemonLogger {
@@ -336,6 +414,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       this.mergeRuntimeConfig(msg.config);
     }
     if (!this.explicitLogFilePath && portChanged) {
+      this.logger.closeSync();
       this.logger = this.createLogger(
         getDaemonLogPath(getEffectiveUid(), this.actualProxyPort),
         this.config.logLevel ?? DEFAULT_LOG_LEVEL,
@@ -381,9 +460,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
 
   /**
    * Adopts a listening `net.Server` FD transferred from `early-bind.ts` via `SCM_RIGHTS`.
+   * Explicitly restores `allowHalfOpen = true` on both the server and every accepted socket (H4).
    */
   adoptTakeoverServer(server: net.Server): void {
     this.proxyServer = server;
+    (server as net.Server & { allowHalfOpen?: boolean }).allowHalfOpen = true;
     const addr = server.address();
     if (typeof addr === "object" && addr !== null) {
       this.actualProxyPort = addr.port;
@@ -391,6 +472,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
     this.logger.info(`Adopted listening proxy server FD via SCM_RIGHTS on ${this.bindHost}:${this.actualProxyPort}`);
     server.on("connection", (socket) => {
+      socket.allowHalfOpen = true;
       this.handleProxyConnection(socket);
     });
     server.on("error", (err) => {
@@ -402,11 +484,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
    * Adopts a buffered early client `net.Socket` transferred via `SCM_RIGHTS`.
    */
   adoptTakeoverSocket(socket: net.Socket): void {
+    socket.allowHalfOpen = true;
     this.logger.debug(
       `Adopted buffered early socket via SCM_RIGHTS (${socket.remoteAddress ?? "?"}:${socket.remotePort ?? "?"})`,
     );
-    this.handleProxyConnection(socket);
-    socket.resume();
+    this.handleProxyConnection(socket, true);
   }
 
   /**
@@ -449,7 +531,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       trackedCorePidsCount: diagInfo ? diagInfo.trackedCorePids.length : 0,
       trackedAgyDetected: diagInfo ? diagInfo.trackedAgyDetected : false,
       proxyAgentTerminal: this.config.proxyAgentTerminal,
-      queuedBootRequests: this.bootQueue.length,
+      queuedBootRequests: this.bootQueue.size,
       traffic: {
         ideAgyProxy: { ...this.traffic.ideAgyProxy },
         terminalDirect: { ...this.traffic.terminalDirect },
@@ -508,25 +590,64 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     let procCheckDetail: string;
     if (classifierMode === "proc") {
       procCheckStatus = "pass";
-      procCheckDetail = `mode=auto (active: /proc) · ${classifierDiag.trackedCorePids.length} core PID(s): ${trackedSummary || "none"}${trackedOverflow}; gemini=[${geminiSummary}]${serverRootsSummary}`;
+      const fallbackSuffix = classifierDiag.lastFallbackReason
+        ? `; lastNote=${classifierDiag.lastFallbackReason}`
+        : "";
+      procCheckDetail = `mode=auto (active: /proc) · ${classifierDiag.trackedCorePids.length} core PID(s): ${trackedSummary || "none"}${trackedOverflow}; gemini=[${geminiSummary}]${serverRootsSummary}${fallbackSuffix}`;
     } else if (classifierMode === "domain-manual") {
       procCheckStatus = "pass";
       procCheckDetail = `mode=domain (manual) · proxyDomains=${this.config.proxyDomains.length}, directDomains=${this.config.directDomains.length}`;
     } else {
       procCheckStatus = "warn";
-      procCheckDetail = `mode=auto (fallback: domain) · /proc unavailable or non-Linux; gemini=[${geminiSummary}]`;
+      const reasonSuffix = classifierDiag.lastFallbackReason
+        ? ` (${classifierDiag.lastFallbackReason})`
+        : "";
+      procCheckDetail = `mode=auto (fallback: domain)${reasonSuffix} · gemini=[${geminiSummary}]`;
     }
 
-    const logSize = this.logger.getFileSizeBytes();
-    const logLevel = this.logger.getLevel();
-    const logFilePath = this.logger.getLogFilePath();
+    // L3: Inspect actual UDS socket permissions instead of hardcoding "0600"
+    let udsModeStr = "unknown";
+    let udsModeStatus: "pass" | "warn" = "pass";
+    try {
+      const udsStat = fs.statSync(this.socketPath);
+      const udsMode = udsStat.mode & 0o777;
+      udsModeStr = `0${udsMode.toString(8)}`;
+      if (process.platform !== "win32" && udsMode !== 0o600) {
+        udsModeStatus = "warn";
+      }
+    } catch {
+      udsModeStr = "missing";
+      udsModeStatus = "warn";
+    }
+
+    // L3: Inspect actual DaemonLogger health (write/rotate errors & file permissions)
+    const logHealth = this.logger.getHealthInfo();
+    let logCheckStatus: "pass" | "warn" | "fail" = "pass";
+    const logHealthNotes: string[] = [];
+    if (logHealth.lastWriteError) {
+      logCheckStatus = "fail";
+      logHealthNotes.push(`writeError=${logHealth.lastWriteError}`);
+    }
+    if (logHealth.lastRotateError) {
+      logCheckStatus = "fail";
+      logHealthNotes.push(`rotateError=${logHealth.lastRotateError}`);
+    }
+    if (logCheckStatus === "pass" && logHealth.exists && !logHealth.modeOk) {
+      logCheckStatus = "warn";
+      logHealthNotes.push(
+        `unsafeMode=0${(logHealth.mode ?? 0).toString(8)} (expected 0600)`,
+      );
+    }
+    const logModeNote =
+      logHealth.mode !== null ? `, mode=0${logHealth.mode.toString(8)}` : "";
+    const logNotesSuffix = logHealthNotes.length > 0 ? ` — ${logHealthNotes.join("; ")}` : "";
 
     const checks: DiagnosticCheckItem[] = [
       {
         id: "remoteDaemon",
         label: "Remote Tether Daemon (UDS)",
-        status: "pass",
-        detail: `PID ${process.pid} · ${this.socketPath} (0600, ${this.windows.size} window(s))`,
+        status: udsModeStatus,
+        detail: `PID ${process.pid} · ${this.socketPath} (${udsModeStr}, ${this.windows.size} window(s))`,
       },
       {
         id: "remoteProxy",
@@ -560,8 +681,8 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       {
         id: "remoteLogFile",
         label: "Remote Log File",
-        status: "pass",
-        detail: `${logFilePath} (level=${logLevel}, ${formatByteSize(logSize)} / ${formatByteSize(this.logMaxBytes)})`,
+        status: logCheckStatus,
+        detail: `${logHealth.logFilePath} (level=${logHealth.level}, ${formatByteSize(logHealth.sizeBytes)} / ${formatByteSize(logHealth.maxBytes)}${logModeNote})${logNotesSuffix}`,
       },
     ];
 
@@ -637,6 +758,20 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       s.close();
     }
 
+    // Destroy any pending unauthenticated tunnel sockets (Practical Tip #3)
+    for (const unauthSock of this.pendingUnauthTunnelSockets) {
+      if (!unauthSock.destroyed) {
+        unauthSock.destroy();
+      }
+    }
+    this.pendingUnauthTunnelSockets.clear();
+
+    // H3: Destroy EVERY accepted UDS socket (including pre-HELLO and upgrade sockets)
+    for (const sock of this.acceptedUdsSockets) {
+      sock.end();
+      sock.destroy();
+    }
+    this.acceptedUdsSockets.clear();
     for (const win of this.windows.values()) {
       win.socket.end();
       win.socket.destroy();
@@ -645,23 +780,69 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     this.statsSubscribers.clear();
     this.leaderWindowId = null;
 
-    await Promise.all([
-      this.closeServer(this.proxyServer),
-      this.closeServer(this.tunnelServer),
-      this.closeServer(this.udsServer),
-    ]);
+    // M11: Stop accepting new connections first, drain active proxy sockets with bounded deadline.
+    // Guard against Node's net.Server.close() unconditionally calling unlink(socketPath) on UDS:
+    // if another daemon already replaced socketPath with a different inode, do NOT call udsServer.close().
+    let socketReplacedByAnotherDaemon = false;
+    try {
+      if (this.ownedSocketIno !== null && fs.existsSync(this.socketPath)) {
+        const currentIno = fs.statSync(this.socketPath).ino;
+        if (currentIno !== this.ownedSocketIno) {
+          socketReplacedByAnotherDaemon = true;
+        }
+      }
+    } catch {
+      // Ignore stat race
+    }
+
+    this.httpProxy.close();
+    const proxyClosePromise = this.closeServer(this.proxyServer);
+    const tunnelClosePromise = this.closeServer(this.tunnelServer);
+    let udsClosePromise: Promise<void>;
+    if (socketReplacedByAnotherDaemon && this.udsServer) {
+      this.udsServer.removeAllListeners();
+      this.udsServer.on("error", () => {
+        // Ignore transient errors on retired UDS server
+      });
+      this.udsServer.unref();
+      udsClosePromise = Promise.resolve();
+    } else {
+      udsClosePromise = this.closeServer(this.udsServer);
+    }
+
+    if (this.activeProxySockets.size > 0) {
+      await this.waitForProxySocketsDrain(this.shutdownDrainTimeoutMs);
+      for (const sock of this.activeProxySockets) {
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }
+      this.activeProxySockets.clear();
+    }
+
+    await Promise.all([proxyClosePromise, tunnelClosePromise, udsClosePromise]);
 
     this.proxyServer = null;
     this.tunnelServer = null;
     this.udsServer = null;
 
-    try {
-      if (fs.existsSync(this.socketPath)) {
-        fs.unlinkSync(this.socketPath);
+    // M11: Unlink UDS socket ONLY if its inode still matches the socket THIS daemon created
+    if (!socketReplacedByAnotherDaemon) {
+      try {
+        if (this.ownedSocketIno !== null && fs.existsSync(this.socketPath)) {
+          const currentIno = fs.statSync(this.socketPath).ino;
+          if (currentIno === this.ownedSocketIno) {
+            fs.unlinkSync(this.socketPath);
+          }
+        }
+      } catch {
+        // Ignore unlink race
       }
-    } catch {
-      // Ignore unlink race
     }
+    this.ownedSocketIno = null;
+
+    // Practical Tip #2: Synchronously flush & close persistent async log FD before exit
+    this.logger.closeSync();
 
     this.emit("shutdown", reason, exitCode);
     this.onExit?.(exitCode, reason);
@@ -729,6 +910,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
             this.socketPath = getDaemonSocketPath(getEffectiveUid(), this.actualProxyPort);
           }
           if (!this.explicitLogFilePath && prevPort !== this.actualProxyPort) {
+            this.logger.closeSync();
             this.logger = this.createLogger(
               getDaemonLogPath(getEffectiveUid(), this.actualProxyPort),
               this.config.logLevel ?? DEFAULT_LOG_LEVEL,
@@ -801,6 +983,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         } catch {
           // Best-effort on non-POSIX filesystems
         }
+        try {
+          this.ownedSocketIno = fs.statSync(this.socketPath).ino;
+        } catch {
+          this.ownedSocketIno = null;
+        }
         server.on("error", (err) => {
           this.logger.warn(`UDS server transient error: ${err.message}`);
         });
@@ -820,45 +1007,26 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     return `${detail.method} ${detail.host}:${detail.port} -> ${detail.route} (${context})`;
   }
 
-  private handleProxyConnection(clientSocket: net.Socket): void {
+  private handleProxyConnection(clientSocket: net.Socket, resumeAfterEmit = false): void {
     if (this.stopping) {
       clientSocket.destroy();
       return;
     }
 
-    const debugEnabled = this.logger.isLevelEnabled("debug");
-    const classifierMode = this.classifier.getMode();
-
-    void handleHttpProxySocket(clientSocket, {
-      config: this.config,
-      classifierMode,
-      classify: (sock) =>
-        this.classifier.classifyConnection({
-          remoteAddress: sock.remoteAddress,
-          remotePort: sock.remotePort,
-          localAddress: sock.localAddress,
-          localPort: sock.localPort,
-        }),
-      classifyDetailed: debugEnabled
-        ? (sock) =>
-            this.classifier.classifyConnectionDetailed({
-              remoteAddress: sock.remoteAddress,
-              remotePort: sock.remotePort,
-              localAddress: sock.localAddress,
-              localPort: sock.localPort,
-            })
-        : undefined,
-      onRouteDecision: debugEnabled
-        ? (detail) => {
-            this.logger.debug(this.formatRouteDecisionLog(detail));
-          }
-        : undefined,
-      acquireTunnel: (isCoreIde, sock) => this.acquireTunnel(isCoreIde, sock),
-      onConnectionStart: (bucket) => this.recordConnectionStart(bucket),
-      onConnectionEnd: (bucket) => this.recordConnectionEnd(bucket),
-      onBytesUp: (bucket, bytes) => this.recordBytesUp(bucket, bytes),
-      onBytesDown: (bucket, bytes) => this.recordBytesDown(bucket, bytes),
+    clientSocket.allowHalfOpen = true;
+    this.activeProxySockets.add(clientSocket);
+    clientSocket.once("close", () => {
+      this.activeProxySockets.delete(clientSocket);
+      if (this.activeProxySockets.size === 0 && this.proxyDrainResolvers.length > 0) {
+        const resolvers = this.proxyDrainResolvers.splice(0, this.proxyDrainResolvers.length);
+        for (const r of resolvers) {
+          r();
+        }
+      }
     });
+
+    // Boundary 1: acceptSocket performs synchronous /proc classification BEFORE llhttp parses!
+    this.httpProxy.acceptSocket(clientSocket, { resumeAfterEmit });
   }
 
   private acquireTunnel(isCoreIde: boolean, clientSocket: net.Socket): Promise<MuxSession> {
@@ -892,7 +1060,24 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       );
     }
 
-    // Boot Hold Queue: hold socket in memory up to bootQueueTimeoutMs
+    // H7: Bounded Boot Hold Queue with reserved slots for core IDE/agy requests
+    const nonIdeCap = Math.max(0, this.maxBootQueueSize - this.coreIdeReservedSlots);
+    if (!isCoreIde && this.bootQueue.size >= nonIdeCap) {
+      this.logger.warn(
+        `Boot Hold Queue non-IDE cap reached (queued=${this.bootQueue.size}, cap=${nonIdeCap}); rejecting non-IDE request (503)`,
+      );
+      return Promise.reject(
+        new TunnelUnavailableError("Boot Hold Queue capacity reached for non-IDE requests", 503),
+      );
+    }
+    if (this.bootQueue.size >= this.maxBootQueueSize) {
+      this.logger.warn(
+        `Boot Hold Queue full (queued=${this.bootQueue.size}, max=${this.maxBootQueueSize}); rejecting request (503)`,
+      );
+      return Promise.reject(new TunnelUnavailableError("Boot Hold Queue is full", 503));
+    }
+
+    // Boot Hold Queue: hold socket in memory up to bootQueueTimeoutMs (O(1) Set tracking)
     const timeoutMs = this.config.bootQueueTimeoutMs;
     return new Promise<MuxSession>((resolve, reject) => {
       const entry: BootQueueEntry = {
@@ -902,7 +1087,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         timer: setTimeout(() => {
           this.removeBootQueueEntry(entry);
           this.logger.warn(
-            `Boot Hold Queue timed out after ${timeoutMs}ms (remaining=${this.bootQueue.length})`,
+            `Boot Hold Queue timed out after ${timeoutMs}ms (remaining=${this.bootQueue.size})`,
           );
           reject(
             new TunnelUnavailableError(
@@ -921,9 +1106,9 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
 
       entry.timer.unref?.();
       clientSocket.once("close", entry.onClientClose);
-      this.bootQueue.push(entry);
+      this.bootQueue.add(entry);
       this.logger.info(
-        `Enqueued request in Boot Hold Queue (queued=${this.bootQueue.length}, isCoreIde=${isCoreIde})`,
+        `Enqueued request in Boot Hold Queue (queued=${this.bootQueue.size}, isCoreIde=${isCoreIde})`,
       );
       this.scheduleStatusBroadcast();
     });
@@ -932,34 +1117,53 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private removeBootQueueEntry(entry: BootQueueEntry): void {
     clearTimeout(entry.timer);
     entry.clientSocket.off("close", entry.onClientClose);
-    const idx = this.bootQueue.indexOf(entry);
-    if (idx !== -1) {
-      this.bootQueue.splice(idx, 1);
-    }
+    this.bootQueue.delete(entry);
   }
 
   private flushBootQueue(session: MuxSession): void {
-    if (this.bootQueue.length === 0) {
+    if (this.bootQueue.size === 0) {
       return;
     }
-    const entries = this.bootQueue.splice(0, this.bootQueue.length);
-    this.logger.info(`Flushing ${entries.length} request(s) from Boot Hold Queue`);
+    const entries = [...this.bootQueue];
+    this.bootQueue.clear();
+    this.logger.info(
+      `Flushing ${entries.length} request(s) from Boot Hold Queue in batches of ${this.bootQueueFlushBatchSize}`,
+    );
+
+    // Clear timers/listeners immediately while releasing connections in bounded setImmediate waves (H7)
     for (const entry of entries) {
       clearTimeout(entry.timer);
       entry.clientSocket.off("close", entry.onClientClose);
-      if (entry.clientSocket.destroyed) {
-        entry.reject(new TunnelUnavailableError("Client closed before tunnel became ready", 503));
-      } else {
-        entry.resolve(session);
-      }
     }
+
+    let offset = 0;
+    const releaseBatch = (): void => {
+      const end = Math.min(offset + this.bootQueueFlushBatchSize, entries.length);
+      for (; offset < end; offset += 1) {
+        const entry = entries[offset];
+        if (!entry) continue;
+        if (this.stopping || session.isClosed) {
+          entry.reject(new TunnelUnavailableError("Reverse tunnel closed while flushing queue", 503));
+        } else if (entry.clientSocket.destroyed) {
+          entry.reject(new TunnelUnavailableError("Client closed before tunnel became ready", 503));
+        } else {
+          entry.resolve(session);
+        }
+      }
+      if (offset < entries.length) {
+        setImmediate(releaseBatch);
+      }
+    };
+
+    releaseBatch();
   }
 
   private rejectBootQueue(err: Error): void {
-    if (this.bootQueue.length === 0) {
+    if (this.bootQueue.size === 0) {
       return;
     }
-    const entries = this.bootQueue.splice(0, this.bootQueue.length);
+    const entries = [...this.bootQueue];
+    this.bootQueue.clear();
     for (const entry of entries) {
       clearTimeout(entry.timer);
       entry.clientSocket.off("close", entry.onClientClose);
@@ -972,6 +1176,25 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       socket.destroy();
       return;
     }
+
+    // Practical Tip #3: Multi-tenant host protection — cap concurrent unauthenticated tunnel sockets
+    if (this.pendingUnauthTunnelSockets.size >= this.maxPendingUnauthTunnelConnections) {
+      const now = Date.now();
+      if (now - this.lastUnauthCapWarnAt >= 5_000) {
+        this.lastUnauthCapWarnAt = now;
+        this.logger.warn(
+          `Rejected incoming tunnel connection: unauthenticated connection cap (${this.maxPendingUnauthTunnelConnections}) reached`,
+        );
+      }
+      socket.destroy();
+      return;
+    }
+
+    this.pendingUnauthTunnelSockets.add(socket);
+    const removePendingUnauth = (): void => {
+      this.pendingUnauthTunnelSockets.delete(socket);
+    };
+    socket.once("close", removePendingUnauth);
 
     const session = new MuxSession(socket, {
       role: "server",
@@ -992,6 +1215,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       }, this.authTimeoutMs)
       .then(
         () => {
+          removePendingUnauth();
           if (this.stopping || session.isClosed) {
             session.close();
             return;
@@ -1029,6 +1253,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
           this.broadcastStatusNow();
         },
         (err: unknown) => {
+          removePendingUnauth();
           const message = err instanceof Error ? err.message : String(err);
           this.logger.warn(`Rejected incoming tunnel connection: ${message}`);
           if (this.tunnelSession === null) {
@@ -1084,6 +1309,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   }
 
   private handleUdsClient(socket: net.Socket): void {
+    this.acceptedUdsSockets.add(socket);
     let registeredWindowId: string | null = null;
 
     const framer = new NdjsonFramer({
@@ -1121,6 +1347,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     });
 
     socket.on("close", () => {
+      this.acceptedUdsSockets.delete(socket);
       if (registeredWindowId !== null) {
         this.handleWindowDisconnected(registeredWindowId, socket);
       }
@@ -1238,12 +1465,18 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   }
 
   private handleWindowHello(socket: net.Socket, msg: ExtendedRemoteHelloMessage): void {
-    // Upgrade safety: if incoming client speaks a newer protocolVersion or strictly newer
-    // semver extensionVersion, gracefully step aside so the upgraded extension takes over cleanly.
+    // Upgrade safety (H3): if incoming client speaks a newer protocolVersion or strictly newer
+    // semver extensionVersion, explicitly notify & close the triggering socket, then shut down
+    // cleanly so udsServer.close() never deadlocks and the upgraded extension takes over immediately.
     if (msg.protocolVersion > PROTOCOL_VERSION) {
       this.logger.info(
         `Newer protocolVersion ${msg.protocolVersion} > ${PROTOCOL_VERSION} detected; stepping aside`,
       );
+      sendNdjson(socket, {
+        type: "SHUTTING_DOWN",
+        reason: "protocol-upgrade",
+      } satisfies DaemonToRemoteExtMessage);
+      socket.end();
       void this.shutdown("protocol-upgrade", 0);
       return;
     }
@@ -1257,6 +1490,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
           this.logger.info(
             `Newer extensionVersion ${msg.extensionVersion} > ${this.daemonExtensionVersion} detected; stepping aside`,
           );
+          sendNdjson(socket, {
+            type: "SHUTTING_DOWN",
+            reason: "extension-upgrade",
+          } satisfies DaemonToRemoteExtMessage);
+          socket.end();
           void this.shutdown("extension-upgrade", 0);
           return;
         }
@@ -1605,6 +1843,24 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
   }
 
+  private waitForProxySocketsDrain(timeoutMs: number): Promise<void> {
+    if (this.activeProxySockets.size === 0 || timeoutMs <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      this.proxyDrainResolvers.push(done);
+    });
+  }
+
   private closeServer(server: net.Server | null): Promise<void> {
     if (!server) {
       return Promise.resolve();
@@ -1673,6 +1929,14 @@ function sendParentTakeoverMsg(msg: WorkerToParentTakeoverMessage): void {
 }
 
 async function runDaemonCli(cliArgs: ParsedDaemonCliArgs): Promise<void> {
+  // L2: Validate production CLI ports (keep programmatic RemoteProxyDaemon({ port: 0 }) valid for tests)
+  const effectiveProxyPort = cliArgs.remoteProxyPort ?? DEFAULT_REMOTE_PROXY_PORT;
+  const effectiveTunnelPort = cliArgs.tunnelPort ?? DEFAULT_TUNNEL_PORT;
+  const portValidationErr = validateRemotePorts(effectiveProxyPort, effectiveTunnelPort);
+  if (portValidationErr) {
+    throw new Error(portValidationErr);
+  }
+
   const daemon = new RemoteProxyDaemon({
     remoteProxyPort: cliArgs.remoteProxyPort,
     tunnelPort: cliArgs.tunnelPort,
@@ -1684,10 +1948,25 @@ async function runDaemonCli(cliArgs: ParsedDaemonCliArgs): Promise<void> {
   });
 
   const handleSignal = (signal: string): void => {
+    daemon.flushLogsSync();
     void daemon.shutdown(`signal:${signal}`, 0);
   };
   process.on("SIGTERM", () => handleSignal("SIGTERM"));
   process.on("SIGINT", () => handleSignal("SIGINT"));
+  process.on("uncaughtException", (err: Error) => {
+    daemon.flushLogsSync();
+    const message = err.stack ?? err.message;
+    sendParentTakeoverMsg({ type: "WORKER_ERROR", message: `uncaughtException: ${message}` });
+    void daemon.shutdown(`uncaughtException:${err.message}`, 1).finally(() => {
+      daemon.flushLogsSync();
+      process.exit(1);
+    });
+  });
+  process.on("unhandledRejection", (reason: unknown) => {
+    const message = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+    daemon.flushLogsSync();
+    sendParentTakeoverMsg({ type: "WORKER_ERROR", message: `unhandledRejection: ${message}` });
+  });
 
   if (!cliArgs.takeoverMode || typeof process.send !== "function") {
     await daemon.start();

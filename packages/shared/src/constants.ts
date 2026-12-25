@@ -102,6 +102,35 @@ export const DEFAULT_PING_TIMEOUT_MS = 15_000 as const;
 export const DEFAULT_STANDBY_GRACE_MS = 30_000 as const;
 export const DEFAULT_AUTH_TIMEOUT_MS = 5_000 as const;
 
+export const REMOTE_PORT_MIN = 1024 as const;
+export const REMOTE_PORT_MAX = 65535 as const;
+
+/**
+ * Validates that `remoteProxyPort` and `tunnelPort` are distinct integers within
+ * `[REMOTE_PORT_MIN, REMOTE_PORT_MAX]` (`1024..65535`).
+ * Returns a descriptive error string when invalid, or `null` when valid.
+ */
+export function validateRemotePorts(remoteProxyPort: number, tunnelPort: number): string | null {
+  if (
+    !Number.isInteger(remoteProxyPort) ||
+    remoteProxyPort < REMOTE_PORT_MIN ||
+    remoteProxyPort > REMOTE_PORT_MAX
+  ) {
+    return `remoteProxyPort must be an integer between ${REMOTE_PORT_MIN} and ${REMOTE_PORT_MAX} (got ${String(remoteProxyPort)})`;
+  }
+  if (
+    !Number.isInteger(tunnelPort) ||
+    tunnelPort < REMOTE_PORT_MIN ||
+    tunnelPort > REMOTE_PORT_MAX
+  ) {
+    return `tunnelPort must be an integer between ${REMOTE_PORT_MIN} and ${REMOTE_PORT_MAX} (got ${String(tunnelPort)})`;
+  }
+  if (remoteProxyPort === tunnelPort) {
+    return `remoteProxyPort and tunnelPort must not be equal (both are ${remoteProxyPort})`;
+  }
+  return null;
+}
+
 /**
  * Computes the Unix domain socket path for the remote tether daemon.
  */

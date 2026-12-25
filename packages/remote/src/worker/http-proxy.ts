@@ -1,3 +1,4 @@
+import http, { type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import {
@@ -15,23 +16,9 @@ import type { DetailedClassificationResult, TrafficClass } from "./proc-classifi
 export const DEFAULT_MAX_HTTP_HEADER_BYTES = 64 * 1024; // 64 KiB
 export const DEFAULT_HEADER_TIMEOUT_MS = 30_000;
 export const DEFAULT_DIRECT_CONNECT_TIMEOUT_MS = 15_000;
+const ERROR_SOCKET_CLOSE_GRACE_MS = 2_000;
 
 export type TrafficBucketKey = keyof TrafficStats;
-
-export interface ParsedHttpProxyRequest {
-  method: string;
-  requestTarget: string;
-  httpVersion: string;
-  host: string;
-  port: number;
-  isConnect: boolean;
-  /** Origin-form target for direct HTTP requests (e.g. `/path?q=1`). */
-  originPath: string;
-  /** Absolute-form target for proxied HTTP requests (e.g. `http://example.com/path?q=1`). */
-  absoluteUri: string;
-  rawHeaders: Array<[string, string]>;
-  trailingBytes: Buffer;
-}
 
 export interface RouteDecision {
   route: "direct" | "tunnel";
@@ -62,11 +49,18 @@ export class TunnelUnavailableError extends Error {
   }
 }
 
-export interface HttpProxyHandlerContext {
-  config: RemoteRuntimeConfig;
-  classifierMode?: ClassifierMode;
+export interface PreclassifiedSocketInfo {
+  trafficClass: TrafficClass | null;
+  detailed: DetailedClassificationResult | null;
+  classifierMode: ClassifierMode;
+}
+
+export interface HttpProxyServerContext {
+  getConfig: () => RemoteRuntimeConfig;
+  getClassifierMode: () => ClassifierMode;
   classify: (socket: net.Socket) => TrafficClass | null;
   classifyDetailed?: (socket: net.Socket) => DetailedClassificationResult;
+  isDebugRouteLogEnabled?: () => boolean;
   onRouteDecision?: (detail: RouteDecisionDetail) => void;
   acquireTunnel: (isCoreIde: boolean, clientSocket: net.Socket) => Promise<MuxSession>;
   onConnectionStart: (bucket: TrafficBucketKey) => void;
@@ -78,11 +72,28 @@ export interface HttpProxyHandlerContext {
   directConnectTimeoutMs?: number;
 }
 
-const HOP_BY_HOP_HEADERS = new Set<string>([
-  "proxy-connection",
-  "proxy-authorization",
+export interface HttpProxyBridge {
+  readonly server: http.Server;
+  /**
+   * Synchronously performs `/proc` classification BEFORE handing `socket` to Node's
+   * `http.Server` (`llhttp`), preserving `allowHalfOpen` and `pauseOnConnect` buffered bytes.
+   */
+  acceptSocket: (socket: net.Socket, options?: { resumeAfterEmit?: boolean }) => void;
+  close: () => void;
+}
+
+interface SocketMetadata {
+  classification: PreclassifiedSocketInfo;
+  activeRequests: number;
+  upgradedToConnect: boolean;
+}
+
+const STANDARD_HOP_BY_HOP_HEADERS = new Set<string>([
   "connection",
   "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "te",
   "trailer",
   "upgrade",
@@ -150,164 +161,49 @@ function parseAuthority(authority: string, defaultPort: number): { host: string;
 }
 
 /**
- * Parses an HTTP proxy request header block (bytes before `\r\n\r\n`) and retains
- * any trailing body / tunneled bytes received in the same TCP segment.
+ * Strips RFC 9110 hop-by-hop headers (including custom headers listed in `Connection`)
+ * from incoming request or response headers.
  */
-export function parseHttpProxyRequest(
-  headerBlock: Buffer,
-  trailingBytes: Buffer,
-): ParsedHttpProxyRequest | null {
-  const text = headerBlock.toString("latin1");
-  const lines = text.split("\r\n");
-  const requestLine = lines[0];
-  if (!requestLine) {
-    return null;
+function stripHopByHopHeaders(
+  headers: IncomingHttpHeaders,
+  options?: { stripTransferEncoding?: boolean },
+): OutgoingHttpHeaders {
+  const dynamicHop = new Set<string>(STANDARD_HOP_BY_HOP_HEADERS);
+  if (options?.stripTransferEncoding) {
+    dynamicHop.add("transfer-encoding");
   }
 
-  const firstSpace = requestLine.indexOf(" ");
-  const secondSpace = requestLine.indexOf(" ", firstSpace + 1);
-  if (firstSpace <= 0 || secondSpace <= firstSpace + 1) {
-    return null;
+  const connHeader = headers["connection"];
+  const connValues = Array.isArray(connHeader) ? connHeader : connHeader ? [connHeader] : [];
+  for (const val of connValues) {
+    for (const token of val.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name.length > 0) {
+        dynamicHop.add(name);
+      }
+    }
   }
 
-  const method = requestLine.slice(0, firstSpace).trim();
-  const requestTarget = requestLine.slice(firstSpace + 1, secondSpace).trim();
-  const httpVersion = requestLine.slice(secondSpace + 1).trim();
-
-  if (!method || !requestTarget || !httpVersion.startsWith("HTTP/")) {
-    return null;
-  }
-
-  const rawHeaders: Array<[string, string]> = [];
-  let hostHeaderValue: string | null = null;
-
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!line) {
+  const out: OutgoingHttpHeaders = {};
+  for (const [rawKey, value] of Object.entries(headers)) {
+    if (value === undefined) {
       continue;
     }
-    const colonIdx = line.indexOf(":");
-    if (colonIdx <= 0) {
+    const lower = rawKey.toLowerCase();
+    if (dynamicHop.has(lower)) {
       continue;
     }
-    const name = line.slice(0, colonIdx).trim();
-    const value = line.slice(colonIdx + 1).trim();
-    rawHeaders.push([name, value]);
-    if (name.toLowerCase() === "host" && hostHeaderValue === null) {
-      hostHeaderValue = value;
-    }
+    out[rawKey] = value;
   }
-
-  const isConnect = method.toUpperCase() === "CONNECT";
-
-  if (isConnect) {
-    const authority = parseAuthority(requestTarget, 443);
-    if (!authority) {
-      return null;
-    }
-    return {
-      method: "CONNECT",
-      requestTarget,
-      httpVersion,
-      host: authority.host,
-      port: authority.port,
-      isConnect: true,
-      originPath: "",
-      absoluteUri: requestTarget,
-      rawHeaders,
-      trailingBytes,
-    };
-  }
-
-  // Plain HTTP request (absolute-form expected from HTTP proxy clients; also tolerate origin-form with Host header)
-  if (/^https?:\/\//i.test(requestTarget)) {
-    let url: URL;
-    try {
-      url = new URL(requestTarget);
-    } catch {
-      return null;
-    }
-    const defaultPort = url.protocol === "https:" ? 443 : 80;
-    const port = url.port.length > 0 ? Number(url.port) : defaultPort;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return null;
-    }
-    const rawHost = url.hostname.startsWith("[") && url.hostname.endsWith("]")
-      ? url.hostname.slice(1, -1)
-      : url.hostname;
-    if (!rawHost) {
-      return null;
-    }
-    const originPath = `${url.pathname || "/"}${url.search}`;
-    return {
-      method,
-      requestTarget,
-      httpVersion,
-      host: rawHost,
-      port,
-      isConnect: false,
-      originPath,
-      absoluteUri: requestTarget,
-      rawHeaders,
-      trailingBytes,
-    };
-  }
-
-  // Fallback for origin-form HTTP request with Host header
-  if (!hostHeaderValue) {
-    return null;
-  }
-  const authority = parseAuthority(hostHeaderValue, 80);
-  if (!authority) {
-    return null;
-  }
-  const originPath = requestTarget.startsWith("/") ? requestTarget : `/${requestTarget}`;
-  const hostFormatted = formatHostHeader(authority.host, authority.port, 80);
-  const absoluteUri = `http://${hostFormatted}${originPath}`;
-
-  return {
-    method,
-    requestTarget,
-    httpVersion,
-    host: authority.host,
-    port: authority.port,
-    isConnect: false,
-    originPath,
-    absoluteUri,
-    rawHeaders,
-    trailingBytes,
-  };
+  return out;
 }
 
-/**
- * Serializes a plain HTTP request for forwarding, stripping proxy hop-by-hop headers,
- * ensuring `Host` is present, and forcing `Connection: close`.
- */
-export function buildForwardedHttpHeader(
-  req: ParsedHttpProxyRequest,
-  form: "origin" | "absolute",
-): Buffer {
-  const target = form === "origin" ? req.originPath : req.absoluteUri;
-  const lines: string[] = [`${req.method} ${target} ${req.httpVersion}`];
-  let hasHost = false;
-
-  for (const [name, value] of req.rawHeaders) {
-    const lower = name.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower)) {
-      continue;
-    }
-    if (lower === "host") {
-      hasHost = true;
-    }
-    lines.push(`${name}: ${value}`);
+function estimateHttpHeadersBytes(rawHeaders: readonly string[]): number {
+  let total = 32; // request/status line overhead
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    total += (rawHeaders[i]?.length ?? 0) + (rawHeaders[i + 1]?.length ?? 0) + 4;
   }
-
-  if (!hasHost) {
-    lines.push(`Host: ${formatHostHeader(req.host, req.port, 80)}`);
-  }
-  lines.push("Connection: close");
-
-  return Buffer.from(`${lines.join("\r\n")}\r\n\r\n`, "latin1");
+  return total;
 }
 
 /**
@@ -363,7 +259,7 @@ export function resolveProxyRoute(
     };
   }
 
-  // trafficClass === null -> domain-manual or domain-fallback mode
+  // trafficClass === null -> domain-manual, domain-fallback, or indeterminate /proc fallback
   if (matchesAnyPattern(host, config.proxyDomains)) {
     return {
       route: "tunnel",
@@ -390,10 +286,23 @@ export function resolveProxyRoute(
   };
 }
 
-function sendHttpError(socket: net.Socket, statusCode: number, reason: string, body?: string): void {
-  if (socket.destroyed || !socket.writable) {
+function finishHttpError(
+  socket: Duplex,
+  statusCode: number,
+  reason: string,
+  body?: string,
+): void {
+  if (socket.destroyed) {
     return;
   }
+  if (!socket.writable) {
+    socket.destroy();
+    return;
+  }
+
+  // Drain any unread client payload so half-open sockets terminate cleanly (H6)
+  socket.resume();
+
   const message = body ?? `${statusCode} ${reason}`;
   const bodyBuf = Buffer.from(`${message}\n`, "utf8");
   const response =
@@ -401,93 +310,53 @@ function sendHttpError(socket: net.Socket, statusCode: number, reason: string, b
     `Content-Type: text/plain; charset=utf-8\r\n` +
     `Content-Length: ${bodyBuf.length}\r\n` +
     `Connection: close\r\n\r\n`;
+
+  const killTimer = setTimeout(() => {
+    if (!socket.destroyed) {
+      socket.destroy();
+    }
+  }, ERROR_SOCKET_CLOSE_GRACE_MS);
+  killTimer.unref?.();
+
+  socket.once("close", () => {
+    clearTimeout(killTimer);
+  });
+
   socket.end(Buffer.concat([Buffer.from(response, "latin1"), bodyBuf]));
 }
 
-function readHttpHeader(
-  socket: net.Socket,
-  maxBytes: number,
-  timeoutMs: number,
-): Promise<{ headerBlock: Buffer; trailingBytes: Buffer } | null> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      socket.off("data", onData);
-      socket.off("end", onEnd);
-      socket.off("close", onClose);
-      socket.off("error", onError);
-    };
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new TunnelUnavailableError("Timed out reading HTTP proxy request headers", 408));
-    }, timeoutMs);
-    timer.unref?.();
-
-    const onData = (chunk: Buffer): void => {
-      if (settled) {
-        return;
-      }
-      chunks.push(chunk);
-      totalBytes += chunk.length;
-
-      const combined = chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks, totalBytes);
-      const delimIdx = combined.indexOf("\r\n\r\n");
-
-      if (delimIdx !== -1) {
-        settled = true;
-        socket.pause();
-        cleanup();
-        const headerBlock = combined.subarray(0, delimIdx);
-        const trailingBytes = combined.subarray(delimIdx + 4);
-        resolve({ headerBlock, trailingBytes });
-        return;
-      }
-
-      if (totalBytes > maxBytes) {
-        settled = true;
-        cleanup();
-        reject(new TunnelUnavailableError("HTTP request headers too large", 431));
-        return;
-      }
-
-      // Collapse accumulated chunks to avoid repeated scanning overhead
-      chunks.length = 0;
-      chunks.push(combined);
-    };
-
-    const onEnd = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(null);
-    };
-
-    const onClose = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(null);
-    };
-
-    const onError = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    socket.on("data", onData);
-    socket.on("end", onEnd);
-    socket.on("close", onClose);
-    socket.on("error", onError);
+function sendResponseError(
+  res: ServerResponse,
+  statusCode: number,
+  reason: string,
+  body?: string,
+): void {
+  const socket = res.socket;
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  const message = `${body ?? `${statusCode} ${reason}`}\n`;
+  const bodyBuf = Buffer.from(message, "utf8");
+  res.writeHead(statusCode, reason, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Length": bodyBuf.length,
+    Connection: "close",
   });
+  res.end(bodyBuf);
+
+  if (socket && !socket.destroyed) {
+    const killTimer = setTimeout(() => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    }, ERROR_SOCKET_CLOSE_GRACE_MS);
+    killTimer.unref?.();
+    socket.once("close", () => clearTimeout(killTimer));
+  }
 }
 
 function connectDirectTcp(host: string, port: number, timeoutMs: number): Promise<net.Socket> {
@@ -538,10 +407,10 @@ function connectDirectTcp(host: string, port: number, timeoutMs: number): Promis
  * with proper TCP half-close propagation, error teardown, and accurate traffic accounting.
  */
 function bridgeDuplex(
-  clientSocket: net.Socket,
+  clientSocket: Duplex,
   upstream: Duplex,
   bucket: TrafficBucketKey,
-  ctx: HttpProxyHandlerContext,
+  ctx: HttpProxyServerContext,
   initialUpstreamBytes: Buffer,
 ): void {
   let finished = false;
@@ -571,11 +440,9 @@ function bridgeDuplex(
   clientSocket.on("error", abortBoth);
   upstream.on("error", abortBoth);
 
-  clientSocket.on("close", (hadError: boolean) => {
+  clientSocket.on("close", () => {
     clientClosed = true;
-    if (hadError && !upstream.destroyed) {
-      upstream.destroy();
-    } else if (!clientSocket.readableEnded && !upstream.destroyed) {
+    if (!clientSocket.readableEnded && !upstream.destroyed) {
       upstream.destroy();
     }
     if (clientClosed && upstreamClosed) {
@@ -609,152 +476,628 @@ function bridgeDuplex(
   });
 }
 
-/**
- * Handles a single incoming client connection on the remote HTTP proxy port.
- */
-export async function handleHttpProxySocket(
-  clientSocket: net.Socket,
-  ctx: HttpProxyHandlerContext,
-): Promise<void> {
-  clientSocket.setNoDelay(true);
-  // Prevent unhandled socket errors before bridging begins
-  const noopError = (): void => {};
-  clientSocket.on("error", noopError);
+interface ParsedPlainHttpTarget {
+  host: string;
+  port: number;
+  originPath: string;
+  absoluteUri: string;
+}
 
+function parsePlainHttpTarget(req: IncomingMessage): ParsedPlainHttpTarget | null {
+  const rawUrl = (req.url ?? "").trim();
+  if (!rawUrl) {
+    return null;
+  }
+
+  // M9: Reject non-CONNECT absolute https:// requests with 501 Not Implemented
+  if (/^https:\/\//i.test(rawUrl)) {
+    throw new TunnelUnavailableError("HTTPS requests must use HTTP CONNECT tunneling", 501);
+  }
+
+  if (/^http:\/\//i.test(rawUrl)) {
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return null;
+    }
+    const port = url.port.length > 0 ? Number(url.port) : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+    const rawHost =
+      url.hostname.startsWith("[") && url.hostname.endsWith("]")
+        ? url.hostname.slice(1, -1)
+        : url.hostname;
+    if (!rawHost) {
+      return null;
+    }
+    const originPath = `${url.pathname || "/"}${url.search}`;
+    return {
+      host: rawHost,
+      port,
+      originPath,
+      absoluteUri: rawUrl,
+    };
+  }
+
+  const hostHeader = req.headers["host"];
+  if (!hostHeader) {
+    return null;
+  }
+  const authority = parseAuthority(hostHeader, 80);
+  if (!authority) {
+    return null;
+  }
+  const originPath = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`;
+  const hostFormatted = formatHostHeader(authority.host, authority.port, 80);
+  return {
+    host: authority.host,
+    port: authority.port,
+    originPath,
+    absoluteUri: `http://${hostFormatted}${originPath}`,
+  };
+}
+
+/**
+ * Creates a `node:http` (`llhttp`) proxy bridge fed by an external `net.Server`
+ * (supporting both cold-started and `SCM_RIGHTS`-adopted listeners & early sockets).
+ *
+ * Guarantees:
+ * - Pre-classifies every socket via `/proc` synchronously BEFORE handing it to `llhttp`.
+ * - Preserves `allowHalfOpen` half-close semantics (`httpAllowHalfOpen = true`) across `SCM_RIGHTS`
+ *   while destroying idle/premature EOF sockets cleanly (H4, H6).
+ * - Preserves `mode: "connect"` (L4 passthrough) vs `mode: "http"` (absolute-form HTTP/1.1
+ *   streaming over `MuxStream`, NEVER turning plaintext HTTP into `CONNECT :80`).
+ * - Enforces `maxHeaderSize` (M8 -> 431), rejects non-CONNECT `https://` with `501` (M9),
+ *   strips RFC 9110 hop-by-hop headers, and supports HTTP/1.1 Keep-Alive on client sockets.
+ */
+export function createHttpProxyServer(ctx: HttpProxyServerContext): HttpProxyBridge {
   const maxHeaderBytes = ctx.maxHeaderBytes ?? DEFAULT_MAX_HTTP_HEADER_BYTES;
   const headerTimeoutMs = ctx.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS;
   const directTimeoutMs = ctx.directConnectTimeoutMs ?? DEFAULT_DIRECT_CONNECT_TIMEOUT_MS;
 
-  // Classify connection immediately while client TCP socket is definitely still alive in /proc/net/tcp.
-  // Only invoke detailed classification (which reads exe symlink) when debug logging callback is enabled.
-  const detailed =
-    ctx.onRouteDecision && ctx.classifyDetailed
-      ? ctx.classifyDetailed(clientSocket)
-      : null;
-  const trafficClass = detailed ? detailed.trafficClass : ctx.classify(clientSocket);
+  const socketMetaMap = new WeakMap<net.Socket, SocketMetadata>();
+  const activeSockets = new Set<net.Socket>();
 
-  let headerResult: { headerBlock: Buffer; trailingBytes: Buffer } | null;
-  try {
-    headerResult = await readHttpHeader(clientSocket, maxHeaderBytes, headerTimeoutMs);
-  } catch (err) {
-    if (err instanceof TunnelUnavailableError) {
-      sendHttpError(clientSocket, err.statusCode, err.statusCode === 431 ? "Request Header Fields Too Large" : "Request Timeout", err.message);
-    } else if (!clientSocket.destroyed) {
-      clientSocket.destroy();
+  const httpServer = http.createServer({
+    maxHeaderSize: maxHeaderBytes,
+    keepAliveTimeout: 5_000,
+    headersTimeout: headerTimeoutMs,
+    requestTimeout: 0, // Never time out long-lived SSE / gRPC / streaming responses
+  });
+  // H4: Keep writable half open when client sends request + immediate TCP FIN
+  (httpServer as http.Server & { httpAllowHalfOpen?: boolean }).httpAllowHalfOpen = true;
+
+  const getOrClassifySocket = (socket: net.Socket): PreclassifiedSocketInfo => {
+    const currentMode = ctx.getClassifierMode();
+    const existing = socketMetaMap.get(socket);
+    if (existing && existing.classification.classifierMode === currentMode) {
+      return existing.classification;
     }
-    return;
-  }
 
-  if (!headerResult || clientSocket.destroyed) {
-    return;
-  }
+    // Re-evaluate if routingMode/classifierMode hot-switched on an existing Keep-Alive socket!
+    const debugEnabled = Boolean(ctx.isDebugRouteLogEnabled?.() && ctx.onRouteDecision);
+    let updated: PreclassifiedSocketInfo;
+    if (currentMode === "domain-manual") {
+      updated = {
+        trafficClass: null,
+        detailed: debugEnabled ? { trafficClass: null, reason: "domain-manual" } : null,
+        classifierMode: currentMode,
+      };
+    } else {
+      const detailed =
+        debugEnabled && ctx.classifyDetailed ? ctx.classifyDetailed(socket) : null;
+      const trafficClass = detailed ? detailed.trafficClass : ctx.classify(socket);
+      updated = { trafficClass, detailed, classifierMode: currentMode };
+    }
+    if (existing) {
+      existing.classification = updated;
+    }
+    return updated;
+  };
 
-  const parsed = parseHttpProxyRequest(headerResult.headerBlock, headerResult.trailingBytes);
-  if (!parsed) {
-    sendHttpError(clientSocket, 400, "Bad Request", "Malformed HTTP proxy request");
-    return;
-  }
-
-  const decision = resolveProxyRoute(parsed.host, trafficClass, ctx.config);
-
-  if (ctx.onRouteDecision) {
-    ctx.onRouteDecision({
-      method: parsed.method,
-      host: parsed.host,
-      port: parsed.port,
-      route: decision.route,
-      bucket: decision.bucket,
-      classifierMode: ctx.classifierMode ?? (trafficClass === null ? "domain-fallback" : "proc"),
-      pid: detailed?.pid,
-      exe: detailed?.exe,
-      reason: decision.reason ?? detailed?.reason ?? "unknown",
-    });
-  }
-
-  if (decision.route === "direct") {
-    let upstream: net.Socket;
-    try {
-      upstream = await connectDirectTcp(parsed.host, parsed.port, directTimeoutMs);
-    } catch (err) {
-      if (err instanceof TunnelUnavailableError && err.statusCode === 504) {
-        sendHttpError(clientSocket, 504, "Gateway Timeout", err.message);
-      } else {
-        const msg = err instanceof Error ? err.message : String(err);
-        sendHttpError(clientSocket, 502, "Bad Gateway", `Direct connect failed: ${msg}`);
+  const openTunnelStreamWithFailoverRetry = async (
+    isCoreIde: boolean,
+    clientSocket: net.Socket,
+    target: { mode: "connect" | "http"; host: string; port: number },
+  ): Promise<Duplex> => {
+    const maxAttempts = target.mode === "http" ? 2 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const session = await ctx.acquireTunnel(isCoreIde, clientSocket);
+      if (clientSocket.destroyed) {
+        throw new TunnelUnavailableError("Client disconnected before tunnel stream opened", 503);
       }
+      const openStartedAt = Date.now();
+      try {
+        const stream = await session.openStream(target);
+        // Belt-and-suspenders guard for C1
+        if (stream.destroyed || stream.errored) {
+          if (attempt + 1 < maxAttempts && session.isClosed) {
+            continue;
+          }
+          throw new MuxOpenError("STREAM_CLOSED", "Tunnel stream closed before ready");
+        }
+        return stream;
+      } catch (err) {
+        // If a Keep-Alive HTTP request immediately raced a Leader -> Standby tunnel drop,
+        // retry once so it seamlessly enters the Boot Hold Queue for the promoted Standby.
+        if (
+          attempt + 1 < maxAttempts &&
+          session.isClosed &&
+          Date.now() - openStartedAt < 25 &&
+          !clientSocket.destroyed
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new TunnelUnavailableError("Reverse tunnel unavailable during failover", 503);
+  };
+
+  // M8 / H6: Handle llhttp parser errors (431 oversize header, 408 timeout, 400 malformed, premature EOF)
+  httpServer.on("clientError", (err: NodeJS.ErrnoException, socket: Duplex) => {
+    if (socket.destroyed) {
+      return;
+    }
+    if (err.code === "ECONNRESET" || !socket.writable) {
+      socket.destroy();
+      return;
+    }
+    if (err.code === "HPE_HEADER_OVERFLOW") {
+      finishHttpError(
+        socket,
+        431,
+        "Request Header Fields Too Large",
+        "HTTP request headers too large",
+      );
+      return;
+    }
+    if (err.code === "ERR_HTTP_REQUEST_TIMEOUT") {
+      finishHttpError(socket, 408, "Request Timeout", "Timed out reading HTTP proxy request headers");
+      return;
+    }
+    finishHttpError(socket, 400, "Bad Request", "Malformed HTTP proxy request");
+  });
+
+  // L4 HTTPS / arbitrary TCP CONNECT tunneling (`mode: "connect"`)
+  httpServer.on("connect", (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+    const netSock = clientSocket as net.Socket;
+    netSock.setNoDelay(true);
+    netSock.allowHalfOpen = true;
+
+    const meta = socketMetaMap.get(netSock);
+    if (meta) {
+      meta.upgradedToConnect = true;
+    }
+
+    // Pause immediately while routing / awaiting Boot Hold Queue / dialing upstream
+    clientSocket.pause();
+
+    const noopError = (): void => {};
+    clientSocket.on("error", noopError);
+
+    const authority = parseAuthority(req.url ?? "", 443);
+    if (!authority) {
+      finishHttpError(clientSocket, 400, "Bad Request", "Malformed CONNECT authority");
       return;
     }
 
-    if (clientSocket.destroyed) {
-      upstream.destroy();
+    const classification = getOrClassifySocket(netSock);
+    const config = ctx.getConfig();
+    const decision = resolveProxyRoute(authority.host, classification.trafficClass, config);
+
+    if (ctx.onRouteDecision && (ctx.isDebugRouteLogEnabled?.() ?? true)) {
+      ctx.onRouteDecision({
+        method: "CONNECT",
+        host: authority.host,
+        port: authority.port,
+        route: decision.route,
+        bucket: decision.bucket,
+        classifierMode: classification.classifierMode,
+        pid: classification.detailed?.pid,
+        exe: classification.detailed?.exe,
+        reason: decision.reason ?? classification.detailed?.reason ?? "unknown",
+      });
+    }
+
+    if (decision.route === "direct") {
+      void connectDirectTcp(authority.host, authority.port, directTimeoutMs).then(
+        (upstream) => {
+          if (clientSocket.destroyed) {
+            upstream.destroy();
+            return;
+          }
+          clientSocket.off("error", noopError);
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          bridgeDuplex(clientSocket, upstream, decision.bucket, ctx, head);
+        },
+        (err: unknown) => {
+          if (err instanceof TunnelUnavailableError && err.statusCode === 504) {
+            finishHttpError(clientSocket, 504, "Gateway Timeout", err.message);
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            finishHttpError(clientSocket, 502, "Bad Gateway", `Direct connect failed: ${msg}`);
+          }
+        },
+      );
       return;
     }
 
-    clientSocket.off("error", noopError);
+    // Tunnel CONNECT route (`mode: "connect"`)
+    void (async () => {
+      let stream: Duplex;
+      try {
+        stream = await openTunnelStreamWithFailoverRetry(decision.isCoreIde, netSock, {
+          mode: "connect",
+          host: authority.host,
+          port: authority.port,
+        });
+      } catch (err) {
+        if (err instanceof TunnelUnavailableError) {
+          finishHttpError(
+            clientSocket,
+            err.statusCode,
+            err.statusCode === 504 ? "Gateway Timeout" : "Service Unavailable",
+            err.message,
+          );
+        } else if (err instanceof MuxOpenError && err.code === "OPEN_TIMEOUT") {
+          finishHttpError(clientSocket, 504, "Gateway Timeout", err.message);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          finishHttpError(clientSocket, 502, "Bad Gateway", `Tunnel upstream failed: ${msg}`);
+        }
+        return;
+      }
 
-    if (parsed.isConnect) {
+      if (clientSocket.destroyed) {
+        stream.destroy();
+        return;
+      }
+
+      clientSocket.off("error", noopError);
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      bridgeDuplex(clientSocket, upstream, decision.bucket, ctx, parsed.trailingBytes);
-    } else {
-      const headerBuf = buildForwardedHttpHeader(parsed, "origin");
-      const initial =
-        parsed.trailingBytes.length > 0
-          ? Buffer.concat([headerBuf, parsed.trailingBytes])
-          : headerBuf;
-      bridgeDuplex(clientSocket, upstream, decision.bucket, ctx, initial);
+      bridgeDuplex(clientSocket, stream, decision.bucket, ctx, head);
+    })();
+  });
+
+  // Plaintext HTTP proxy (`mode: "http"` over MuxStream, or direct `http.request`)
+  httpServer.on("request", (req: IncomingMessage, res: ServerResponse) => {
+    const clientSocket = req.socket;
+    const meta = socketMetaMap.get(clientSocket);
+    if (meta) {
+      meta.activeRequests += 1;
     }
-    return;
-  }
 
-  // Tunnel route
-  let session: MuxSession;
-  try {
-    session = await ctx.acquireTunnel(decision.isCoreIde, clientSocket);
-  } catch (err) {
-    const statusCode = err instanceof TunnelUnavailableError ? err.statusCode : 503;
-    const reason = statusCode === 504 ? "Gateway Timeout" : "Service Unavailable";
-    const msg = err instanceof Error ? err.message : String(err);
-    sendHttpError(clientSocket, statusCode, reason, msg);
-    return;
-  }
+    let requestFinished = false;
+    const onRequestDone = (): void => {
+      if (requestFinished) {
+        return;
+      }
+      requestFinished = true;
+      if (meta) {
+        meta.activeRequests = Math.max(0, meta.activeRequests - 1);
+        // H4: Once all active responses finish on a half-closed socket, close our write half cleanly
+        if (
+          meta.activeRequests === 0 &&
+          !meta.upgradedToConnect &&
+          clientSocket.readableEnded &&
+          !clientSocket.destroyed &&
+          !clientSocket.writableEnded
+        ) {
+          clientSocket.end();
+        }
+      }
+    };
+    res.once("finish", onRequestDone);
+    res.once("close", onRequestDone);
 
-  if (clientSocket.destroyed) {
-    return;
-  }
+    // Pause request body stream BEFORE any await so zero body bytes are lost in Boot Hold Queue
+    req.pause();
 
-  let stream: Duplex;
-  try {
-    stream = await session.openStream({
-      mode: parsed.isConnect ? "connect" : "http",
-      host: parsed.host,
-      port: parsed.port,
+    let target: ParsedPlainHttpTarget | null;
+    try {
+      target = parsePlainHttpTarget(req);
+    } catch (err) {
+      if (err instanceof TunnelUnavailableError && err.statusCode === 501) {
+        sendResponseError(res, 501, "Not Implemented", err.message);
+        return;
+      }
+      sendResponseError(res, 400, "Bad Request", "Malformed HTTP proxy request");
+      return;
+    }
+
+    if (!target) {
+      sendResponseError(res, 400, "Bad Request", "Malformed HTTP proxy request");
+      return;
+    }
+
+    const classification = getOrClassifySocket(clientSocket);
+    const config = ctx.getConfig();
+    const decision = resolveProxyRoute(target.host, classification.trafficClass, config);
+
+    if (ctx.onRouteDecision && (ctx.isDebugRouteLogEnabled?.() ?? true)) {
+      ctx.onRouteDecision({
+        method: req.method ?? "GET",
+        host: target.host,
+        port: target.port,
+        route: decision.route,
+        bucket: decision.bucket,
+        classifierMode: classification.classifierMode,
+        pid: classification.detailed?.pid,
+        exe: classification.detailed?.exe,
+        reason: decision.reason ?? classification.detailed?.reason ?? "unknown",
+      });
+    }
+
+    const forwardedHeaders = stripHopByHopHeaders(req.headers);
+    const hasHost = Object.keys(forwardedHeaders).some((k) => k.toLowerCase() === "host");
+    if (!hasHost) {
+      forwardedHeaders["host"] = formatHostHeader(target.host, target.port, 80);
+    }
+
+    const forwardHttpRequest = (tunnelStream: Duplex | null): void => {
+      let statsActive = true;
+      ctx.onConnectionStart(decision.bucket);
+      const endStatsOnce = (): void => {
+        if (!statsActive) {
+          return;
+        }
+        statsActive = false;
+        ctx.onConnectionEnd(decision.bucket);
+      };
+
+      ctx.onBytesUp(decision.bucket, estimateHttpHeadersBytes(req.rawHeaders));
+
+      let upstreamReq: http.ClientRequest;
+      let directUpstreamSocket: net.Socket | null = null;
+      if (tunnelStream === null) {
+        // Direct HTTP: origin-form request target + Connection: close upstream (client stays Keep-Alive)
+        // Use allowHalfOpen: true so client TCP FIN half-close (H4) can propagate cleanly!
+        upstreamReq = http.request({
+          host: target.host,
+          port: target.port,
+          method: req.method ?? "GET",
+          path: target.originPath,
+          headers: {
+            ...forwardedHeaders,
+            connection: "close",
+          },
+          setHost: false,
+          timeout: directTimeoutMs,
+          createConnection: () => {
+            const s = net.connect({
+              host: target.host,
+              port: target.port,
+              allowHalfOpen: true,
+            });
+            s.setNoDelay(true);
+            directUpstreamSocket = s;
+            return s;
+          },
+        });
+
+        // H4: If client half-closed the request socket with TCP FIN, propagate FIN to direct upstream
+        // once all request bytes have been written, while keeping the readable half open for the response.
+        const propagateDirectHalfClose = (): void => {
+          const sock = directUpstreamSocket ?? upstreamReq.socket;
+          if (sock && !sock.destroyed && !sock.writableEnded) {
+            sock.end();
+          }
+        };
+        const onClientFin = (): void => {
+          if (upstreamReq.writableFinished) {
+            propagateDirectHalfClose();
+          }
+        };
+        if (clientSocket.readableEnded) {
+          upstreamReq.once("finish", propagateDirectHalfClose);
+        } else {
+          clientSocket.once("end", onClientFin);
+          upstreamReq.once("finish", () => {
+            if (clientSocket.readableEnded) {
+              propagateDirectHalfClose();
+            }
+          });
+          res.once("close", () => {
+            clientSocket.off("end", onClientFin);
+          });
+        }
+      } else {
+        // Tunnel HTTP (`mode: "http"`): absolute-form URI over MuxStream (100% compatible with local-tunnel-worker!)
+        upstreamReq = http.request({
+          method: req.method ?? "GET",
+          path: target.absoluteUri,
+          headers: {
+            ...forwardedHeaders,
+            connection: "close",
+          },
+          setHost: false,
+          createConnection: () => tunnelStream as unknown as net.Socket,
+        });
+      }
+
+      upstreamReq.on("timeout", () => {
+        upstreamReq.destroy(
+          new TunnelUnavailableError(`Direct connect to ${target.host}:${target.port} timed out`, 504),
+        );
+      });
+
+      upstreamReq.on("error", (err: Error) => {
+        endStatsOnce();
+        if (tunnelStream && !tunnelStream.destroyed) {
+          tunnelStream.destroy();
+        }
+        if (err instanceof TunnelUnavailableError && err.statusCode === 504) {
+          sendResponseError(res, 504, "Gateway Timeout", err.message);
+        } else {
+          sendResponseError(res, 502, "Bad Gateway", `Upstream HTTP request failed: ${err.message}`);
+        }
+      });
+
+      upstreamReq.on("response", (upstreamRes: IncomingMessage) => {
+        ctx.onBytesDown(decision.bucket, estimateHttpHeadersBytes(upstreamRes.rawHeaders));
+
+        // Strip RFC 9110 hop-by-hop headers (keep Content-Length; let Node manage client Keep-Alive / chunking)
+        const respHeaders = stripHopByHopHeaders(upstreamRes.headers, {
+          stripTransferEncoding: true,
+        });
+
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.statusMessage, respHeaders);
+
+        upstreamRes.on("data", (chunk: Buffer) => {
+          ctx.onBytesDown(decision.bucket, chunk.length);
+        });
+
+        upstreamRes.on("error", () => {
+          endStatsOnce();
+          if (tunnelStream && !tunnelStream.destroyed) {
+            tunnelStream.destroy();
+          }
+          if (!res.destroyed) {
+            res.destroy();
+          }
+        });
+
+        upstreamRes.once("end", () => {
+          endStatsOnce();
+          if (tunnelStream && !tunnelStream.writableEnded && !tunnelStream.destroyed) {
+            tunnelStream.end();
+          }
+        });
+
+        upstreamRes.pipe(res);
+      });
+
+      req.on("data", (chunk: Buffer) => {
+        ctx.onBytesUp(decision.bucket, chunk.length);
+      });
+
+      req.on("aborted", () => {
+        endStatsOnce();
+        upstreamReq.destroy();
+        if (tunnelStream && !tunnelStream.destroyed) {
+          tunnelStream.destroy();
+        }
+      });
+
+      res.once("close", () => {
+        if (!res.writableEnded) {
+          endStatsOnce();
+          upstreamReq.destroy();
+          if (tunnelStream && !tunnelStream.destroyed) {
+            tunnelStream.destroy();
+          }
+        }
+      });
+
+      req.pipe(upstreamReq);
+      req.resume();
+    };
+
+    if (decision.route === "direct") {
+      forwardHttpRequest(null);
+      return;
+    }
+
+    // Tunnel plaintext HTTP route (`mode: "http"`, NEVER `CONNECT :80`!)
+    void (async () => {
+      let stream: Duplex;
+      try {
+        stream = await openTunnelStreamWithFailoverRetry(decision.isCoreIde, clientSocket, {
+          mode: "http",
+          host: target.host,
+          port: target.port,
+        });
+      } catch (err) {
+        if (err instanceof TunnelUnavailableError) {
+          sendResponseError(
+            res,
+            err.statusCode,
+            err.statusCode === 504 ? "Gateway Timeout" : "Service Unavailable",
+            err.message,
+          );
+        } else if (err instanceof MuxOpenError && err.code === "OPEN_TIMEOUT") {
+          sendResponseError(res, 504, "Gateway Timeout", err.message);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          sendResponseError(res, 502, "Bad Gateway", `Tunnel upstream failed: ${msg}`);
+        }
+        return;
+      }
+
+      if (clientSocket.destroyed || res.destroyed) {
+        stream.destroy();
+        return;
+      }
+
+      forwardHttpRequest(stream);
+    })();
+  });
+
+  const acceptSocket = (socket: net.Socket, options?: { resumeAfterEmit?: boolean }): void => {
+    socket.setNoDelay(true);
+    socket.allowHalfOpen = true;
+    activeSockets.add(socket);
+    socket.once("close", () => {
+      activeSockets.delete(socket);
     });
-  } catch (err) {
-    if (err instanceof MuxOpenError && err.code === "OPEN_TIMEOUT") {
-      sendHttpError(clientSocket, 504, "Gateway Timeout", err.message);
-    } else {
-      const msg = err instanceof Error ? err.message : String(err);
-      sendHttpError(clientSocket, 502, "Bad Gateway", `Tunnel upstream failed: ${msg}`);
+
+    // Boundary 1: Synchronously classify via /proc BEFORE handing socket to llhttp!
+    const debugEnabled = Boolean(ctx.isDebugRouteLogEnabled?.() && ctx.onRouteDecision);
+    const classifierMode = ctx.getClassifierMode();
+    const detailed =
+      debugEnabled && ctx.classifyDetailed ? ctx.classifyDetailed(socket) : null;
+    const trafficClass = detailed ? detailed.trafficClass : ctx.classify(socket);
+
+    const meta: SocketMetadata = {
+      classification: { trafficClass, detailed, classifierMode },
+      activeRequests: 0,
+      upgradedToConnect: false,
+    };
+    socketMetaMap.set(socket, meta);
+
+    // H6: Ensure premature EOF or idle Keep-Alive EOF closes half-open sockets cleanly
+    socket.on("end", () => {
+      if (
+        !meta.upgradedToConnect &&
+        meta.activeRequests === 0 &&
+        !socket.destroyed &&
+        !socket.writableEnded
+      ) {
+        socket.end();
+      }
+    });
+
+    httpServer.emit("connection", socket);
+
+    if (options?.resumeAfterEmit) {
+      socket.resume();
     }
-    return;
-  }
+  };
 
-  if (clientSocket.destroyed) {
-    stream.destroy();
-    return;
-  }
+  const close = (): void => {
+    // Destroy idle Keep-Alive sockets immediately so daemon shutdown never stalls waiting on idle clients
+    for (const sock of activeSockets) {
+      const meta = socketMetaMap.get(sock);
+      if (!meta || (!meta.upgradedToConnect && meta.activeRequests === 0)) {
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }
+    }
+    try {
+      httpServer.closeIdleConnections?.();
+      httpServer.close();
+    } catch {
+      // Ignore if unbound
+    }
+  };
 
-  clientSocket.off("error", noopError);
-
-  if (parsed.isConnect) {
-    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    bridgeDuplex(clientSocket, stream, decision.bucket, ctx, parsed.trailingBytes);
-  } else {
-    const headerBuf = buildForwardedHttpHeader(parsed, "absolute");
-    const initial =
-      parsed.trailingBytes.length > 0
-        ? Buffer.concat([headerBuf, parsed.trailingBytes])
-        : headerBuf;
-    bridgeDuplex(clientSocket, stream, decision.bucket, ctx, initial);
-  }
+  return {
+    server: httpServer,
+    acceptSocket,
+    close,
+  };
 }

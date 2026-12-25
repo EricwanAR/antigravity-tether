@@ -1,4 +1,27 @@
+import { BlockList, isIP } from "node:net";
 import { DEFAULT_NO_PROXY } from "./constants.ts";
+
+type IpFamily = "ipv4" | "ipv6";
+
+interface ParsedCidr {
+  network: string;
+  prefix: number;
+  family: IpFamily;
+}
+
+interface CompiledPatternSet {
+  matchAll: boolean;
+  ipBlockList: BlockList | null;
+  exactHosts: Set<string>;
+  wildcardSuffixes: string[];
+  leadingDotSuffixes: string[];
+}
+
+const MAX_SINGLE_BLOCKLIST_CACHE = 256;
+const MAX_RULESET_CACHE = 64;
+
+const singleBlockListCache = new Map<string, BlockList | null>();
+const ruleSetCache = new Map<string, CompiledPatternSet>();
 
 /**
  * Strips brackets, optional :port (without corrupting bare IPv6 addresses),
@@ -36,65 +59,188 @@ export function normalizeHostname(input: string): string {
   return value;
 }
 
-function parseIpv4(ip: string): number | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) {
+function getIpFamily(host: string): IpFamily | null {
+  const version = isIP(host);
+  if (version === 4) {
+    return "ipv4";
+  }
+  if (version === 6) {
+    return "ipv6";
+  }
+  return null;
+}
+
+function parseCidrRule(cidrPattern: string): ParsedCidr | null {
+  const slashIdx = cidrPattern.indexOf("/");
+  if (slashIdx === -1 || cidrPattern.indexOf("/", slashIdx + 1) !== -1) {
     return null;
   }
 
-  let result = 0;
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) {
-      return null;
-    }
-    const octet = Number(part);
-    if (octet < 0 || octet > 255) {
-      return null;
-    }
-    result = ((result << 8) | octet) >>> 0;
+  const network = normalizeHostname(cidrPattern.slice(0, slashIdx));
+  const prefixStr = cidrPattern.slice(slashIdx + 1).trim();
+  if (network.length === 0 || !/^\d{1,3}$/.test(prefixStr)) {
+    return null;
   }
 
-  return result;
-}
-
-function matchIpv4Cidr(hostname: string, cidrPattern: string): boolean {
-  const slashIdx = cidrPattern.indexOf("/");
-  if (slashIdx === -1) {
-    return false;
-  }
-
-  const networkStr = cidrPattern.slice(0, slashIdx);
-  const prefixStr = cidrPattern.slice(slashIdx + 1);
-  if (!/^\d{1,2}$/.test(prefixStr)) {
-    return false;
+  const family = getIpFamily(network);
+  if (family === null) {
+    return null;
   }
 
   const prefix = Number(prefixStr);
-  if (prefix < 0 || prefix > 32) {
+  const maxPrefix = family === "ipv4" ? 32 : 128;
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
+    return null;
+  }
+
+  return { network, prefix, family };
+}
+
+function addPatternToBlockList(blockList: BlockList, normalizedPattern: string): boolean {
+  if (normalizedPattern.includes("/")) {
+    const parsed = parseCidrRule(normalizedPattern);
+    if (!parsed) {
+      return false;
+    }
+    try {
+      blockList.addSubnet(parsed.network, parsed.prefix, parsed.family);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const family = getIpFamily(normalizedPattern);
+  if (family === null) {
     return false;
   }
 
-  const hostIp = parseIpv4(hostname);
-  const netIp = parseIpv4(networkStr);
-  if (hostIp === null || netIp === null) {
-    return false;
-  }
-
-  if (prefix === 0) {
+  try {
+    blockList.addAddress(normalizedPattern, family);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+function getSingleBlockList(patternKey: string): BlockList | null {
+  const cached = singleBlockListCache.get(patternKey);
+  if (cached !== undefined) {
+    return cached;
   }
 
-  const mask = prefix === 32 ? 0xffffffff : (~0 << (32 - prefix)) >>> 0;
-  return ((hostIp & mask) >>> 0) === ((netIp & mask) >>> 0);
+  const blockList = new BlockList();
+  const entry = addPatternToBlockList(blockList, patternKey) ? blockList : null;
+
+  if (singleBlockListCache.size >= MAX_SINGLE_BLOCKLIST_CACHE) {
+    const oldestKey = singleBlockListCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      singleBlockListCache.delete(oldestKey);
+    }
+  }
+  singleBlockListCache.set(patternKey, entry);
+  return entry;
+}
+
+function checkBlockList(blockList: BlockList, normHost: string, hostFamily: IpFamily): boolean {
+  try {
+    return blockList.check(normHost, hostFamily);
+  } catch {
+    return false;
+  }
+}
+
+function compilePatternSet(patterns: readonly string[]): CompiledPatternSet {
+  const exactHosts = new Set<string>();
+  const wildcardSuffixes: string[] = [];
+  const leadingDotSuffixes: string[] = [];
+  let matchAll = false;
+  let ipBlockList: BlockList | null = null;
+
+  for (const rawPattern of patterns) {
+    const trimmed = rawPattern.trim().toLowerCase();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (trimmed === "*") {
+      matchAll = true;
+      continue;
+    }
+
+    if (trimmed.includes("/")) {
+      const candidate: BlockList = ipBlockList ?? new BlockList();
+      if (addPatternToBlockList(candidate, trimmed)) {
+        ipBlockList = candidate;
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith("*.")) {
+      const suffix = normalizeHostname(trimmed.slice(2));
+      if (suffix.length > 0) {
+        wildcardSuffixes.push(suffix);
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith(".")) {
+      const suffix = normalizeHostname(trimmed.slice(1));
+      if (suffix.length > 0) {
+        leadingDotSuffixes.push(suffix);
+      }
+      continue;
+    }
+
+    const normPattern = normalizeHostname(trimmed);
+    if (normPattern.length === 0) {
+      continue;
+    }
+
+    if (getIpFamily(normPattern) !== null) {
+      const candidate: BlockList = ipBlockList ?? new BlockList();
+      if (addPatternToBlockList(candidate, normPattern)) {
+        ipBlockList = candidate;
+      }
+    } else {
+      exactHosts.add(normPattern);
+    }
+  }
+
+  return {
+    matchAll,
+    ipBlockList,
+    exactHosts,
+    wildcardSuffixes,
+    leadingDotSuffixes,
+  };
+}
+
+function getCompiledPatternSet(patterns: readonly string[]): CompiledPatternSet {
+  const cacheKey = patterns.join("\0");
+  const cached = ruleSetCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const compiled = compilePatternSet(patterns);
+  if (ruleSetCache.size >= MAX_RULESET_CACHE) {
+    const oldestKey = ruleSetCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      ruleSetCache.delete(oldestKey);
+    }
+  }
+  ruleSetCache.set(cacheKey, compiled);
+  return compiled;
 }
 
 /**
- * Matches a hostname against a pattern:
+ * Matches a hostname or IP literal against a pattern:
  * - Case-insensitive, strips brackets and ports safely
- * - Exact match (`google.com`, `localhost`, `127.0.0.1`, `::1`)
+ * - Exact match (`google.com`, `localhost`, `127.0.0.1`, `::1`, including IPv4-mapped IPv6)
  * - Wildcard subdomain (`*.google.com` matches `a.google.com`, `a.b.google.com`, not `google.com`)
  * - Leading-dot suffix (`.google.com` matches `google.com` and `*.google.com`, standard NO_PROXY semantics)
- * - IPv4 CIDR (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+ * - IPv4 CIDR (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, including IPv4-mapped IPv6 `::ffff:10.0.0.1`)
+ * - IPv6 CIDR (`::1/128`, `fc00::/7`, `fe80::/10`, `2001:db8::/32`) via Node.js built-in `net.BlockList`
  * - Universal wildcard (`*`)
  */
 export function matchDomainPattern(hostname: string, pattern: string): boolean {
@@ -112,9 +258,14 @@ export function matchDomainPattern(hostname: string, pattern: string): boolean {
     return true;
   }
 
-  // IPv4 CIDR notation
+  // IPv4 / IPv6 CIDR notation via node:net BlockList
   if (trimmedPattern.includes("/")) {
-    return matchIpv4Cidr(normHost, trimmedPattern);
+    const hostFamily = getIpFamily(normHost);
+    if (hostFamily === null) {
+      return false;
+    }
+    const blockList = getSingleBlockList(trimmedPattern);
+    return blockList !== null && checkBlockList(blockList, normHost, hostFamily);
   }
 
   // Wildcard subdomain: *.domain.tld
@@ -140,15 +291,58 @@ export function matchDomainPattern(hostname: string, pattern: string): boolean {
     return false;
   }
 
+  // Exact IP address match via BlockList (handles canonical IPv6 & IPv4-mapped IPv6)
+  if (getIpFamily(normPattern) !== null) {
+    const hostFamily = getIpFamily(normHost);
+    if (hostFamily === null) {
+      return false;
+    }
+    const blockList = getSingleBlockList(normPattern);
+    return blockList !== null && checkBlockList(blockList, normHost, hostFamily);
+  }
+
   return normHost === normPattern;
 }
 
 export function matchesAnyPattern(hostname: string, patterns: readonly string[]): boolean {
-  for (const pattern of patterns) {
-    if (matchDomainPattern(hostname, pattern)) {
+  if (patterns.length === 0) {
+    return false;
+  }
+
+  const normHost = normalizeHostname(hostname);
+  if (normHost.length === 0) {
+    return false;
+  }
+
+  const compiled = getCompiledPatternSet(patterns);
+  if (compiled.matchAll) {
+    return true;
+  }
+
+  const hostFamily = getIpFamily(normHost);
+  if (hostFamily !== null) {
+    return (
+      compiled.ipBlockList !== null &&
+      checkBlockList(compiled.ipBlockList, normHost, hostFamily)
+    );
+  }
+
+  if (compiled.exactHosts.has(normHost)) {
+    return true;
+  }
+
+  for (const suffix of compiled.wildcardSuffixes) {
+    if (normHost.length > suffix.length + 1 && normHost.endsWith(`.${suffix}`)) {
       return true;
     }
   }
+
+  for (const suffix of compiled.leadingDotSuffixes) {
+    if (normHost === suffix || normHost.endsWith(`.${suffix}`)) {
+      return true;
+    }
+  }
+
   return false;
 }
 

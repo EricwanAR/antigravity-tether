@@ -3,7 +3,7 @@
   "displayName": "Antigravity Tether (Local)",
   "description": "%description%",
   "publisher": "ericwanar",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "license": "MIT",
   "author": "EricwanAR",
   "repository": {
@@ -73,5 +73,8 @@
         }
       }
     }
+  },
+  "dependencies": {
+    "socks": "^2.8.11"
   }
 }

@@ -34,10 +34,11 @@ import {
   probeLocalProxy as probeLocalProxyImpl,
 } from "./upstream.ts";
 
-const DEFAULT_CONNECT_TIMEOUT_MS = 8_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 7_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 5_000;
+const MAX_SINGLE_CANDIDATE_TIMEOUT_MS = 3_000;
 
 const RETRYABLE_DIAL_CODES = new Set([
   "ECONNREFUSED",
@@ -140,7 +141,7 @@ function dialSingleCandidate(endpoint: TunnelEndpoint, timeoutMs: number): Promi
 
 async function dialTunnelCandidates(
   parsed: ParsedTunnelUri,
-  timeoutMs: number,
+  deadlineMs: number,
 ): Promise<{ socket: net.Socket; endpoint: TunnelEndpoint }> {
   let lastErr: Error | null = null;
 
@@ -148,13 +149,26 @@ async function dialTunnelCandidates(
     const candidate = parsed.candidates[i];
     if (!candidate) continue;
 
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      const timeoutErr = new Error(
+        `Tunnel connect budget exhausted before dialing ${candidate.host}:${candidate.port}`,
+      ) as Error & { code?: string };
+      timeoutErr.code = "ETIMEDOUT";
+      throw lastErr ?? timeoutErr;
+    }
+
+    const hasMore = i < parsed.candidates.length - 1;
+    const candidateTimeoutMs = hasMore
+      ? Math.min(remainingMs, Math.max(500, Math.min(MAX_SINGLE_CANDIDATE_TIMEOUT_MS, remainingMs)))
+      : remainingMs;
+
     try {
-      const socket = await dialSingleCandidate(candidate, timeoutMs);
+      const socket = await dialSingleCandidate(candidate, candidateTimeoutMs);
       return { socket, endpoint: candidate };
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
       const code = getErrorCode(err);
-      const hasMore = i < parsed.candidates.length - 1;
       if (!hasMore || (code !== undefined && !RETRYABLE_DIAL_CODES.has(code))) {
         throw lastErr;
       }
@@ -200,6 +214,7 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
   private manualDisconnect = false;
   private shuttingDown = false;
   private proxyMarkedUnreachable = false;
+  private proxyConfigRevision = 0;
 
   constructor(options?: LocalTunnelWorkerOptions) {
     super();
@@ -240,6 +255,8 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
    * Live-updates the local upstream proxy configuration without tearing down the tunnel.
    */
   updateLocalProxy(config: LocalProxyConfig): void {
+    this.proxyConfigRevision += 1;
+    this.proxyMarkedUnreachable = false;
     this.localProxy = {
       host: config.host,
       port: config.port,
@@ -271,6 +288,14 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
     }
 
     if (params.localProxy) {
+      const changed =
+        params.localProxy.host !== this.localProxy.host ||
+        params.localProxy.port !== this.localProxy.port ||
+        params.localProxy.type !== this.localProxy.type;
+      if (changed) {
+        this.proxyConfigRevision += 1;
+        this.proxyMarkedUnreachable = false;
+      }
       this.localProxy = { ...params.localProxy };
     }
 
@@ -354,7 +379,8 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
     parsed: ParsedTunnelUri,
     token: Buffer,
   ): Promise<void> {
-    const { socket, endpoint } = await dialTunnelCandidates(parsed, this.connectTimeoutMs);
+    const deadlineMs = Date.now() + this.connectTimeoutMs;
+    const { socket, endpoint } = await dialTunnelCandidates(parsed, deadlineMs);
 
     if (generation !== this.connectionGeneration || this.manualDisconnect || this.shuttingDown) {
       socket.destroy();
@@ -368,7 +394,15 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
     });
 
     session.on("stream", (stream, target, accept, reject) => {
-      this.handleIncomingStream(generation, stream, target, accept, reject);
+      this.handleIncomingStream(
+        session,
+        generation,
+        this.proxyConfigRevision,
+        stream,
+        target,
+        accept,
+        reject,
+      );
     });
 
     session.on("rtt", (rttMs) => {
@@ -385,8 +419,21 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
 
     this.session = session;
 
+    const remainingAuthMs = deadlineMs - Date.now();
+    if (remainingAuthMs <= 0) {
+      const timeoutErr = new MuxProtocolError(
+        "AUTH_TIMEOUT",
+        `Connect budget (${this.connectTimeoutMs}ms) exhausted before authentication`,
+      );
+      if (this.session === session) {
+        this.session = null;
+      }
+      session.destroy(timeoutErr);
+      throw timeoutErr;
+    }
+
     try {
-      await session.authenticateClient(token, this.authTimeoutMs);
+      await session.authenticateClient(token, Math.min(this.authTimeoutMs, remainingAuthMs));
     } catch (err) {
       if (this.session === session) {
         this.session = null;
@@ -478,7 +525,9 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
   }
 
   private handleIncomingStream(
+    session: MuxSession,
     generation: number,
+    proxyRevision: number,
     stream: MuxStream,
     target: OpenTarget,
     accept: StreamAcceptFn,
@@ -489,31 +538,49 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
     void connectUpstream(proxySnapshot, target, this.upstreamTimeoutMs).then(
       (conn) => {
         if (
+          this.session !== session ||
+          session.isClosed ||
           generation !== this.connectionGeneration ||
-          this.shuttingDown ||
-          !this.session ||
-          this.session.isClosed
+          this.shuttingDown
         ) {
           conn.socket.destroy();
           return;
         }
 
-        if (this.proxyMarkedUnreachable) {
+        const accepted = accept();
+        if (!accepted) {
+          conn.socket.destroy();
+          return;
+        }
+
+        if (this.proxyMarkedUnreachable && proxyRevision === this.proxyConfigRevision) {
           this.proxyMarkedUnreachable = false;
           this.lastError = null;
           this.emitStateChanged("localProxyRecovered");
         }
 
-        accept();
         this.bridgeStream(stream, conn.socket, conn.initialData, conn.outboundTransform);
       },
       (err: unknown) => {
+        if (
+          this.session !== session ||
+          generation !== this.connectionGeneration ||
+          this.shuttingDown
+        ) {
+          return;
+        }
+
         const code =
           err instanceof UpstreamConnectError
             ? err.code
             : (getErrorCode(err) ?? "UPSTREAM_CONNECT_FAILED");
         const message = err instanceof Error ? err.message : String(err);
         reject(code, message);
+
+        if (proxyRevision !== this.proxyConfigRevision) {
+          return;
+        }
+
         this.lastError = message;
         this.log("warn", `Upstream connect failed for ${target.host}:${target.port}: ${message}`);
         if (isLocalProxyUnreachableError(err)) {
@@ -714,23 +781,36 @@ function startForkedWorkerIpc(): void {
           })
           .then(
             (status) => {
-              sendIpcMessage({
-                type: "STATUS_RESULT",
-                requestId: msg.requestId,
-                status,
-              });
+              if (status.state === "reconnecting" && status.lastError) {
+                sendIpcMessage({
+                  type: "STATUS_RESULT",
+                  requestId: msg.requestId,
+                  status,
+                  error: status.lastError,
+                  fatal: false,
+                });
+              } else {
+                sendIpcMessage({
+                  type: "STATUS_RESULT",
+                  requestId: msg.requestId,
+                  status,
+                });
+              }
             },
             (err: unknown) => {
+              const message = err instanceof Error ? err.message : String(err);
               sendIpcMessage({
                 type: "LOG",
                 level: "error",
-                message: err instanceof Error ? err.message : String(err),
+                message,
                 timestamp: Date.now(),
               });
               sendIpcMessage({
                 type: "STATUS_RESULT",
                 requestId: msg.requestId,
                 status: worker.getStatus(),
+                error: message,
+                fatal: true,
               });
             },
           );

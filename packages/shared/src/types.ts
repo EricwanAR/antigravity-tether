@@ -107,6 +107,10 @@ export interface ConnectTunnelPayload {
   localProxy?: LocalProxyConfig;
 }
 
+export type ConnectTunnelResult =
+  | { ok: true; status: LocalWorkerStatus }
+  | { ok: false; status: LocalWorkerStatus; error: string; fatal?: boolean };
+
 export interface RemoteStateNotification {
   windowId?: string;
   role: DaemonRole | null;

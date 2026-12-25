@@ -125,7 +125,7 @@ function parseZipEntries(buffer) {
   return entries;
 }
 
-function validateVsix(vsixPath, requiredWorker) {
+function validateVsix(vsixPath, pkgDir, requiredWorker) {
   const relPath = relative(ROOT_DIR, vsixPath);
   const archive = readFileSync(vsixPath);
   const entries = parseZipEntries(archive);
@@ -152,19 +152,79 @@ function validateVsix(vsixPath, requiredWorker) {
     }
   }
 
-  // 2. extension/package.json exists
-  if (!byName.has("extension/package.json")) {
+  // 2. extension/package.json exists, inflates cleanly, and matches disk name/version
+  const pkgJsonEntry = byName.get("extension/package.json");
+  if (!pkgJsonEntry) {
     errors.push("Missing required file: extension/package.json");
+  } else {
+    const inflatedPkgJson = pkgJsonEntry.readBuffer();
+    if (
+      inflatedPkgJson.length !== pkgJsonEntry.uncompressedSize ||
+      inflatedPkgJson.length === 0
+    ) {
+      errors.push(
+        `extension/package.json inflated size mismatch: got ${inflatedPkgJson.length} B, expected ${pkgJsonEntry.uncompressedSize} B`,
+      );
+    } else {
+      try {
+        const parsed = JSON.parse(inflatedPkgJson.toString("utf8"));
+        const diskPkgJson = JSON.parse(
+          readFileSync(join(pkgDir, "package.json"), "utf8"),
+        );
+        if (parsed.name !== diskPkgJson.name) {
+          errors.push(
+            `extension/package.json name mismatch: VSIX has '${parsed.name}', disk has '${diskPkgJson.name}'`,
+          );
+        }
+        if (parsed.version !== diskPkgJson.version) {
+          errors.push(
+            `extension/package.json version mismatch: VSIX has '${parsed.version}', disk has '${diskPkgJson.version}'`,
+          );
+        }
+      } catch (err) {
+        errors.push(
+          `Failed to parse extension/package.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
-  // 3. Required compiled bundles exist
+  // 3. Required compiled bundles exist, inflate cleanly, and match freshly built disk bytes
   for (const requiredFile of [
     "extension/dist/extension.js",
     "extension/dist/panel.js",
     requiredWorker,
   ]) {
-    if (!byName.has(requiredFile)) {
+    const bundleEntry = byName.get(requiredFile);
+    if (!bundleEntry) {
       errors.push(`Missing required bundle: ${requiredFile}`);
+      continue;
+    }
+
+    const inflated = bundleEntry.readBuffer();
+    if (
+      inflated.length !== bundleEntry.uncompressedSize ||
+      inflated.length === 0
+    ) {
+      errors.push(
+        `Bundle ${requiredFile} inflated size mismatch: got ${inflated.length} B, expected ${bundleEntry.uncompressedSize} B`,
+      );
+      continue;
+    }
+
+    const diskPath = join(pkgDir, requiredFile.replace(/^extension\//, ""));
+    if (!existsSync(diskPath)) {
+      errors.push(
+        `Built bundle missing on disk for comparison: ${relative(ROOT_DIR, diskPath)}`,
+      );
+      continue;
+    }
+
+    const diskBuffer = readFileSync(diskPath);
+    if (!inflated.equals(diskBuffer)) {
+      errors.push(
+        `Bundle ${requiredFile} bytes do not match ${relative(ROOT_DIR, diskPath)} (VSIX ${inflated.length} B vs disk ${diskBuffer.length} B)`,
+      );
     }
   }
 
@@ -285,7 +345,7 @@ function packageOne(target, vsceBin) {
     }
   }
 
-  validateVsix(outputPath, target.requiredWorker);
+  validateVsix(outputPath, target.pkgDir, target.requiredWorker);
   return outputPath;
 }
 

@@ -1,13 +1,14 @@
+import http from "node:http";
 import net from "node:net";
 import { Transform } from "node:stream";
 import type { TransformCallback } from "node:stream";
+import { SocksClient } from "socks";
 import type { LocalProbeResult, LocalProxyConfig, OpenTarget } from "@antigravity-tether/shared";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 const MAX_HTTP_HEADER_BYTES = 16 * 1024;
 const HEADER_TERMINATOR = Buffer.from("\r\n\r\n", "ascii");
-const LINE_TERMINATOR = Buffer.from("\r\n", "ascii");
 
 const LOCAL_PROXY_UNREACHABLE_CODES = new Set([
   "PROXY_TCP_CONNECT_FAILED",
@@ -73,144 +74,6 @@ function unbracketHost(host: string): string {
     return trimmed.slice(1, -1);
   }
   return trimmed;
-}
-
-function parseIpv4Bytes(ip: string): Buffer {
-  const parts = ip.split(".");
-  if (parts.length !== 4) {
-    throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv4 address: ${ip}`);
-  }
-  const out = Buffer.allocUnsafe(4);
-  for (let i = 0; i < 4; i += 1) {
-    const octet = Number(parts[i]);
-    if (!Number.isInteger(octet) || octet < 0 || octet > 255) {
-      throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv4 octet in: ${ip}`);
-    }
-    out[i] = octet;
-  }
-  return out;
-}
-
-/**
- * Parses a full, compressed (`::`), or IPv4-mapped IPv6 address into 16 raw bytes.
- */
-export function parseIpv6Bytes(rawIp: string): Buffer {
-  // Strip optional zone ID (e.g. fe80::1%eth0)
-  const zoneIdx = rawIp.indexOf("%");
-  const ip = (zoneIdx === -1 ? rawIp : rawIp.slice(0, zoneIdx)).toLowerCase();
-
-  const doubleColonParts = ip.split("::");
-  if (doubleColonParts.length > 2) {
-    throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv6 address: ${rawIp}`);
-  }
-
-  const parseSide = (side: string): number[] => {
-    if (side.length === 0) {
-      return [];
-    }
-    const groups = side.split(":");
-    const words: number[] = [];
-    for (let i = 0; i < groups.length; i += 1) {
-      const part = groups[i];
-      if (part === undefined || part.length === 0) {
-        throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv6 group in: ${rawIp}`);
-      }
-      if (part.includes(".")) {
-        // IPv4-mapped tail must be the last group
-        if (i !== groups.length - 1) {
-          throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv4-mapped IPv6: ${rawIp}`);
-        }
-        const v4 = parseIpv4Bytes(part);
-        words.push(v4.readUInt16BE(0), v4.readUInt16BE(2));
-      } else {
-        if (!/^[0-9a-f]{1,4}$/.test(part)) {
-          throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv6 hex group "${part}" in: ${rawIp}`);
-        }
-        words.push(parseInt(part, 16));
-      }
-    }
-    return words;
-  };
-
-  let allWords: number[];
-  if (doubleColonParts.length === 2) {
-    const left = parseSide(doubleColonParts[0] ?? "");
-    const right = parseSide(doubleColonParts[1] ?? "");
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) {
-      throw new UpstreamConnectError("INVALID_TARGET", `Invalid compressed IPv6 address: ${rawIp}`);
-    }
-    allWords = [...left, ...new Array<number>(missing).fill(0), ...right];
-  } else {
-    allWords = parseSide(doubleColonParts[0] ?? "");
-    if (allWords.length !== 8) {
-      throw new UpstreamConnectError("INVALID_TARGET", `Invalid IPv6 group count: ${rawIp}`);
-    }
-  }
-
-  const out = Buffer.allocUnsafe(16);
-  for (let i = 0; i < 8; i += 1) {
-    out.writeUInt16BE(allWords[i] ?? 0, i * 2);
-  }
-  return out;
-}
-
-function encodeSocks5TargetAddress(host: string): Buffer {
-  const cleanHost = unbracketHost(host);
-  if (cleanHost.length === 0) {
-    throw new UpstreamConnectError("INVALID_TARGET", "Target host must not be empty");
-  }
-
-  if (net.isIPv4(cleanHost)) {
-    const out = Buffer.allocUnsafe(5);
-    out[0] = 0x01;
-    parseIpv4Bytes(cleanHost).copy(out, 1);
-    return out;
-  }
-
-  if (net.isIPv6(cleanHost)) {
-    const out = Buffer.allocUnsafe(17);
-    out[0] = 0x04;
-    parseIpv6Bytes(cleanHost).copy(out, 1);
-    return out;
-  }
-
-  const domainBuf = Buffer.from(cleanHost, "utf8");
-  if (domainBuf.length > 255) {
-    throw new UpstreamConnectError(
-      "INVALID_TARGET",
-      `SOCKS5 hostname exceeds 255 bytes (${domainBuf.length}): ${cleanHost}`,
-    );
-  }
-
-  const out = Buffer.allocUnsafe(2 + domainBuf.length);
-  out[0] = 0x03;
-  out[1] = domainBuf.length;
-  domainBuf.copy(out, 2);
-  return out;
-}
-
-function describeSocks5ReplyCode(rep: number): string {
-  switch (rep) {
-    case 0x01:
-      return "general SOCKS server failure";
-    case 0x02:
-      return "connection not allowed by ruleset";
-    case 0x03:
-      return "network unreachable";
-    case 0x04:
-      return "host unreachable";
-    case 0x05:
-      return "connection refused";
-    case 0x06:
-      return "TTL expired";
-    case 0x07:
-      return "command not supported";
-    case 0x08:
-      return "address type not supported";
-    default:
-      return `unknown SOCKS5 reply code 0x${rep.toString(16).padStart(2, "0")}`;
-  }
 }
 
 function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.Socket> {
@@ -289,119 +152,48 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
 }
 
 /**
- * Buffered exact-byte reader over a `net.Socket` that preserves leftover bytes
- * for seamless handoff to streaming passthrough after handshake completes.
+ * Rewrites a single HTTP request line from absolute-URI to origin-form if applicable.
+ * Rejects non-CONNECT `https://` absolute URIs (M9).
  */
-class SocketHandshakeReader {
-  private readonly socket: net.Socket;
-  private buffer: Buffer = Buffer.alloc(0);
-  private closed = false;
-  private closeError: Error | null = null;
-  private waiter: {
-    needBytes: number;
-    resolve: () => void;
-    reject: (err: Error) => void;
-  } | null = null;
-
-  private readonly onDataBound: (chunk: Buffer) => void;
-  private readonly onEndBound: () => void;
-  private readonly onCloseBound: () => void;
-  private readonly onErrorBound: (err: Error) => void;
-
-  constructor(socket: net.Socket) {
-    this.socket = socket;
-    this.onDataBound = (chunk: Buffer) => this.handleData(chunk);
-    this.onEndBound = () => this.handleClose(new Error("Upstream proxy closed connection during handshake"));
-    this.onCloseBound = () => this.handleClose(new Error("Upstream proxy socket closed during handshake"));
-    this.onErrorBound = (err: Error) => this.handleClose(err);
-
-    this.socket.on("data", this.onDataBound);
-    this.socket.on("end", this.onEndBound);
-    this.socket.on("close", this.onCloseBound);
-    this.socket.on("error", this.onErrorBound);
+export function rewriteRequestLineToOriginForm(requestLine: string): string {
+  const firstSpace = requestLine.indexOf(" ");
+  if (firstSpace <= 0) {
+    return requestLine;
+  }
+  const secondSpace = requestLine.indexOf(" ", firstSpace + 1);
+  if (secondSpace <= firstSpace + 1) {
+    return requestLine;
   }
 
-  private handleData(chunk: Buffer): void {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    if (this.waiter && this.buffer.length >= this.waiter.needBytes) {
-      const w = this.waiter;
-      this.waiter = null;
-      w.resolve();
-    }
+  const method = requestLine.slice(0, firstSpace);
+  const targetUri = requestLine.slice(firstSpace + 1, secondSpace);
+  const httpVersion = requestLine.slice(secondSpace + 1);
+
+  if (/^https:\/\//i.test(targetUri)) {
+    throw new UpstreamConnectError(
+      "UNSUPPORTED_HTTPS_PROXY_REQUEST",
+      `Non-CONNECT https:// proxy requests are not supported: ${method} ${targetUri}`,
+      false,
+    );
   }
 
-  private handleClose(err: Error): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.closeError = err;
-    if (this.waiter) {
-      const w = this.waiter;
-      this.waiter = null;
-      w.reject(err);
-    }
+  if (!/^http:\/\//i.test(targetUri)) {
+    return requestLine;
   }
 
-  async readExact(count: number, deadlineMs: number): Promise<Buffer> {
-    while (this.buffer.length < count) {
-      if (this.closed) {
-        throw new UpstreamConnectError(
-          "UPSTREAM_HANDSHAKE_EOF",
-          this.closeError?.message ?? "Unexpected EOF during proxy handshake",
-        );
-      }
-
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) {
-        throw new UpstreamConnectError("UPSTREAM_TIMEOUT", "Proxy handshake timed out");
-      }
-
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (this.waiter) {
-            this.waiter = null;
-          }
-          reject(new UpstreamConnectError("UPSTREAM_TIMEOUT", "Proxy handshake timed out"));
-        }, remainingMs);
-
-        this.waiter = {
-          needBytes: count,
-          resolve: () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          reject: (err: Error) => {
-            clearTimeout(timer);
-            reject(
-              err instanceof UpstreamConnectError
-                ? err
-                : new UpstreamConnectError("UPSTREAM_HANDSHAKE_FAILED", err.message),
-            );
-          },
-        };
-      });
-    }
-
-    const result = this.buffer.subarray(0, count);
-    this.buffer = this.buffer.subarray(count);
-    return result;
-  }
-
-  detach(): Buffer {
-    this.socket.pause();
-    this.socket.off("data", this.onDataBound);
-    this.socket.off("end", this.onEndBound);
-    this.socket.off("close", this.onCloseBound);
-    this.socket.off("error", this.onErrorBound);
-    const leftover = this.buffer;
-    this.buffer = Buffer.alloc(0);
-    return leftover;
+  try {
+    const parsed = new URL(targetUri);
+    const originPath = `${parsed.pathname || "/"}${parsed.search}`;
+    return `${method} ${originPath} ${httpVersion}`;
+  } catch {
+    return requestLine;
   }
 }
 
 /**
- * Rewrites ONLY the first HTTP request line from proxy absolute-form
- * (`METHOD http://host[:port]/path HTTP/1.1`) to origin-form (`METHOD /path HTTP/1.1`)
- * for plain HTTP requests forwarded through a SOCKS5 upstream proxy.
+ * Rewrites the first HTTP/1.1 request header block from proxy absolute-form
+ * (`METHOD http://host[:port]/path HTTP/1.1`) to origin-form (`METHOD /path HTTP/1.1`),
+ * strips `Proxy-Connection` / `Proxy-Authorization` headers, and rejects non-CONNECT `https://` URIs (M9).
  */
 export function createHttpAbsoluteToOriginTransform(): Transform {
   let headerRewritten = false;
@@ -417,13 +209,16 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       buffered = buffered.length === 0 ? buf : Buffer.concat([buffered, buf]);
 
-      const lineEnd = buffered.indexOf(LINE_TERMINATOR);
-      if (lineEnd === -1) {
+      const headerEndIdx = buffered.indexOf(HEADER_TERMINATOR);
+      if (headerEndIdx === -1) {
         if (buffered.length > MAX_HTTP_HEADER_BYTES) {
-          headerRewritten = true;
-          const passthrough = buffered;
-          buffered = Buffer.alloc(0);
-          callback(null, passthrough);
+          callback(
+            new UpstreamConnectError(
+              "HTTP_PROXY_HEADER_TOO_LARGE",
+              `HTTP request headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
+              false,
+            ),
+          );
           return;
         }
         callback();
@@ -431,12 +226,30 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
       }
 
       headerRewritten = true;
-      const firstLine = buffered.subarray(0, lineEnd).toString("latin1");
-      const rest = buffered.subarray(lineEnd); // includes leading \r\n
+      const headerBlock = buffered.subarray(0, headerEndIdx).toString("latin1");
+      const rest = buffered.subarray(headerEndIdx + HEADER_TERMINATOR.length);
       buffered = Buffer.alloc(0);
 
-      const rewrittenLine = rewriteRequestLineToOriginForm(firstLine);
-      callback(null, Buffer.concat([Buffer.from(rewrittenLine, "latin1"), rest]));
+      const lines = headerBlock.split("\r\n");
+      const firstLine = lines[0] ?? "";
+      let rewrittenFirstLine: string;
+      try {
+        rewrittenFirstLine = rewriteRequestLineToOriginForm(firstLine);
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      const filteredHeaders = lines.slice(1).filter((line) => {
+        const lower = line.toLowerCase();
+        return (
+          !lower.startsWith("proxy-connection:") &&
+          !lower.startsWith("proxy-authorization:")
+        );
+      });
+
+      const rebuiltHeader = `${[rewrittenFirstLine, ...filteredHeaders].join("\r\n")}\r\n\r\n`;
+      callback(null, Buffer.concat([Buffer.from(rebuiltHeader, "latin1"), rest]));
     },
 
     flush(callback: TransformCallback): void {
@@ -453,49 +266,19 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
 }
 
 /**
- * Rewrites a single HTTP request line from absolute-URI to origin-form if applicable.
- */
-export function rewriteRequestLineToOriginForm(requestLine: string): string {
-  const firstSpace = requestLine.indexOf(" ");
-  if (firstSpace <= 0) {
-    return requestLine;
-  }
-  const secondSpace = requestLine.indexOf(" ", firstSpace + 1);
-  if (secondSpace <= firstSpace + 1) {
-    return requestLine;
-  }
-
-  const method = requestLine.slice(0, firstSpace);
-  const targetUri = requestLine.slice(firstSpace + 1, secondSpace);
-  const httpVersion = requestLine.slice(secondSpace + 1);
-
-  if (!/^https?:\/\//i.test(targetUri)) {
-    return requestLine;
-  }
-
-  try {
-    const parsed = new URL(targetUri);
-    const originPath = `${parsed.pathname || "/"}${parsed.search}`;
-    return `${method} ${originPath} ${httpVersion}`;
-  } catch {
-    return requestLine;
-  }
-}
-
-/**
  * Connects to `target` through a local HTTP upstream proxy.
- * - For `mode === "connect"`: performs HTTP `CONNECT` handshake and preserves any leftover bytes past `\r\n\r\n`.
- * - For `mode === "http"`: connects TCP directly to the local HTTP proxy (remote sends absolute-form HTTP requests).
+ * - For `mode === "connect"`: uses Node built-in `node:http` `CONNECT` with `maxHeaderSize` (M8)
+ *   and preserves any leftover `head` bytes.
+ * - For `mode === "http"`: connects TCP directly to the local HTTP proxy (remote sends
+ *   absolute-form HTTP/1.1 requests; never converted to `CONNECT :80`).
  */
 export async function connectViaHttpProxy(
   localProxy: LocalProxyConfig,
   target: OpenTarget,
   timeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
 ): Promise<UpstreamConnection> {
-  const deadlineMs = Date.now() + timeoutMs;
-  const socket = await connectTcp(localProxy.host, localProxy.port, timeoutMs);
-
   if (target.mode === "http") {
+    const socket = await connectTcp(localProxy.host, localProxy.port, timeoutMs);
     return {
       socket,
       initialData: Buffer.alloc(0),
@@ -503,131 +286,205 @@ export async function connectViaHttpProxy(
   }
 
   const authority = formatHostPort(target.host, target.port);
-  const connectRequest =
-    `CONNECT ${authority} HTTP/1.1\r\n` +
-    `Host: ${authority}\r\n` +
-    `Proxy-Connection: keep-alive\r\n\r\n`;
 
   return new Promise<UpstreamConnection>((resolve, reject) => {
-    let buffered: Buffer = Buffer.alloc(0);
     let settled = false;
+    let tcpConnected = false;
+    let rawSocket: net.Socket | null = null;
 
-    const remainingMs = Math.max(1, deadlineMs - Date.now());
-    const timer = setTimeout(() => {
-      fail(
-        new UpstreamConnectError(
-          "UPSTREAM_TIMEOUT",
-          `HTTP CONNECT to ${authority} via ${formatHostPort(localProxy.host, localProxy.port)} timed out`,
-        ),
-      );
-    }, remainingMs);
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            if (!tcpConnected) {
+              fail(
+                new UpstreamConnectError(
+                  "PROXY_CONNECT_TIMEOUT",
+                  `Timed out connecting to local proxy ${formatHostPort(localProxy.host, localProxy.port)} after ${timeoutMs}ms`,
+                  true,
+                ),
+              );
+            } else {
+              fail(
+                new UpstreamConnectError(
+                  "UPSTREAM_TIMEOUT",
+                  `HTTP CONNECT to ${authority} via ${formatHostPort(localProxy.host, localProxy.port)} timed out`,
+                  false,
+                ),
+              );
+            }
+          }, timeoutMs)
+        : null;
 
-    const cleanupListeners = (): void => {
-      clearTimeout(timer);
-      socket.off("data", onData);
-      socket.off("error", onError);
-      socket.off("end", onEnd);
-      socket.off("close", onClose);
+    const req = http.request({
+      host: localProxy.host,
+      port: localProxy.port,
+      method: "CONNECT",
+      path: authority,
+      headers: {
+        Host: authority,
+        "Proxy-Connection": "keep-alive",
+      },
+      agent: false,
+      maxHeaderSize: MAX_HTTP_HEADER_BYTES,
+      createConnection: () => {
+        const s = net.createConnection({
+          host: localProxy.host,
+          port: localProxy.port,
+          allowHalfOpen: true,
+        });
+        s.setNoDelay(true);
+        s.once("connect", () => {
+          tcpConnected = true;
+        });
+        rawSocket = s;
+        return s;
+      },
+    });
+
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      req.off("connect", onConnect);
+      req.off("response", onResponse);
+      req.off("error", onError);
     };
 
     const fail = (err: UpstreamConnectError): void => {
       if (settled) return;
       settled = true;
-      cleanupListeners();
-      if (!socket.destroyed) {
-        socket.destroy();
+      cleanup();
+      req.destroy();
+      if (rawSocket && !rawSocket.destroyed) {
+        rawSocket.destroy();
       }
       reject(err);
     };
 
-    const onData = (chunk: Buffer): void => {
-      if (settled) return;
-      buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
-
-      const headerEndIdx = buffered.indexOf(HEADER_TERMINATOR);
-      if (headerEndIdx === -1) {
-        if (buffered.length > MAX_HTTP_HEADER_BYTES) {
-          fail(
-            new UpstreamConnectError(
-              "HTTP_PROXY_HEADER_TOO_LARGE",
-              `HTTP CONNECT response headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
-            ),
-          );
-        }
+    const onConnect = (res: http.IncomingMessage, socket: net.Socket, head: Buffer): void => {
+      if (settled) {
+        if (!socket.destroyed) socket.destroy();
         return;
       }
 
-      const headerBlock = buffered.subarray(0, headerEndIdx).toString("latin1");
-      const initialData = buffered.subarray(headerEndIdx + HEADER_TERMINATOR.length);
-
-      const firstLineEnd = headerBlock.indexOf("\r\n");
-      const statusLine = firstLineEnd === -1 ? headerBlock : headerBlock.slice(0, firstLineEnd);
-      const match = /^HTTP\/\d\.\d\s+(\d{3})\b(.*)$/.exec(statusLine);
-      if (!match) {
-        fail(
-          new UpstreamConnectError(
-            "HTTP_PROXY_BAD_RESPONSE",
-            `Malformed HTTP CONNECT status line: "${statusLine}"`,
-          ),
-        );
-        return;
-      }
-
-      const statusCode = Number(match[1]);
+      const statusCode = res.statusCode ?? 0;
       if (statusCode < 200 || statusCode >= 300) {
         fail(
           new UpstreamConnectError(
             "HTTP_PROXY_CONNECT_FAILED",
-            `HTTP proxy rejected CONNECT ${authority}: ${statusLine}`,
+            `HTTP proxy rejected CONNECT ${authority}: HTTP ${statusCode} ${res.statusMessage ?? ""}`.trim(),
+            false,
           ),
         );
         return;
       }
 
       settled = true;
+      cleanup();
       socket.pause();
-      cleanupListeners();
       resolve({
         socket,
-        initialData,
+        initialData: head,
       });
     };
 
-    const onError = (err: Error): void => {
-      fail(new UpstreamConnectError("HTTP_PROXY_ERROR", `HTTP proxy error: ${err.message}`));
-    };
-
-    const onEnd = (): void => {
+    const onResponse = (res: http.IncomingMessage): void => {
+      const statusCode = res.statusCode ?? 0;
+      res.resume();
       fail(
         new UpstreamConnectError(
-          "HTTP_PROXY_EOF",
-          `HTTP proxy closed connection before CONNECT ${authority} completed`,
+          "HTTP_PROXY_CONNECT_FAILED",
+          `HTTP proxy rejected CONNECT ${authority}: HTTP ${statusCode} ${res.statusMessage ?? ""}`.trim(),
+          false,
         ),
       );
     };
 
-    const onClose = (): void => {
+    const onError = (err: NodeJS.ErrnoException): void => {
+      if (err.code === "HPE_HEADER_OVERFLOW") {
+        fail(
+          new UpstreamConnectError(
+            "HTTP_PROXY_HEADER_TOO_LARGE",
+            `HTTP CONNECT response headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
+            false,
+          ),
+        );
+        return;
+      }
+      if (!tcpConnected) {
+        fail(
+          new UpstreamConnectError(
+            "PROXY_TCP_CONNECT_FAILED",
+            `Failed to connect to local proxy ${formatHostPort(localProxy.host, localProxy.port)}: ${err.message}`,
+            true,
+          ),
+        );
+        return;
+      }
       fail(
         new UpstreamConnectError(
-          "HTTP_PROXY_CLOSED",
-          `HTTP proxy socket closed before CONNECT ${authority} completed`,
+          "HTTP_PROXY_ERROR",
+          `HTTP proxy error during CONNECT ${authority}: ${err.message}`,
+          false,
         ),
       );
     };
 
-    socket.on("data", onData);
-    socket.on("error", onError);
-    socket.on("end", onEnd);
-    socket.on("close", onClose);
-
-    socket.write(connectRequest, "latin1");
+    req.once("connect", onConnect);
+    req.once("response", onResponse);
+    req.once("error", onError);
+    req.end();
   });
 }
 
+function classifySocks5Error(err: unknown, target: OpenTarget): UpstreamConnectError {
+  if (err instanceof UpstreamConnectError) {
+    return err;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const lower = message.toLowerCase();
+
+  // Initial greeting / auth negotiation failures indicate the local SOCKS5 proxy itself
+  // is misconfigured, non-SOCKS5, or rejecting NO AUTH.
+  if (
+    lower.includes("initial handshake") ||
+    lower.includes("authentication failed") ||
+    lower.includes("no accepted authentication")
+  ) {
+    return new UpstreamConnectError(
+      "SOCKS5_GREETING_FAILED",
+      `SOCKS5 greeting with local proxy failed: ${message}`,
+      true,
+    );
+  }
+
+  // Per-target rejection (host unreachable, connection refused, TTL expired, etc.)
+  // proves the local SOCKS5 proxy IS reachable and answered normally.
+  if (lower.includes("rejected connection")) {
+    return new UpstreamConnectError(
+      "SOCKS5_CONNECT_FAILED",
+      `SOCKS5 proxy failed to connect to ${formatHostPort(target.host, target.port)}: ${message}`,
+      false,
+    );
+  }
+
+  if (lower.includes("timed out")) {
+    return new UpstreamConnectError(
+      "UPSTREAM_TIMEOUT",
+      `SOCKS5 connect to ${formatHostPort(target.host, target.port)} timed out: ${message}`,
+      false,
+    );
+  }
+
+  return new UpstreamConnectError("SOCKS5_ERROR", message, false);
+}
+
 /**
- * Connects to `target` through a local SOCKS5 upstream proxy (RFC 1928, NO AUTH).
- * Supports both `mode === "connect"` (L4 passthrough) and `mode === "http"`
- * (rewrites the first request line from absolute-URI to origin-form).
+ * Connects to `target` through a local SOCKS5 upstream proxy using the pure-JS `socks` library.
+ * - Pre-connects TCP with `allowHalfOpen: true` so local proxy TCP errors are accurately
+ *   classified as `isLocalProxyUnreachable: true` and half-close semantics are preserved.
+ * - Supports both `mode === "connect"` (L4 passthrough) and `mode === "http"`
+ *   (rewrites absolute-form request line to origin-form, strips `Proxy-Connection`, rejects `https://`).
  */
 export async function connectViaSocks5Proxy(
   localProxy: LocalProxyConfig,
@@ -635,110 +492,50 @@ export async function connectViaSocks5Proxy(
   timeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
 ): Promise<UpstreamConnection> {
   const deadlineMs = Date.now() + timeoutMs;
-  const socket = await connectTcp(localProxy.host, localProxy.port, timeoutMs);
-  const reader = new SocketHandshakeReader(socket);
+  const cleanHost = unbracketHost(target.host);
+  if (cleanHost.length === 0) {
+    throw new UpstreamConnectError("INVALID_TARGET", "Target host must not be empty", false);
+  }
+
+  const existingSocket = await connectTcp(localProxy.host, localProxy.port, timeoutMs);
+  const remainingMs = Math.max(1, deadlineMs - Date.now());
 
   try {
-    // 1. Greeting: VER=0x05, NMETHODS=0x01, METHODS=[0x00 (NO AUTH)]
-    socket.write(Buffer.from([0x05, 0x01, 0x00]));
-    let methodReply: Buffer;
-    try {
-      methodReply = await reader.readExact(2, deadlineMs);
-    } catch (err) {
-      throw new UpstreamConnectError(
-        "SOCKS5_GREETING_FAILED",
-        `SOCKS5 greeting with local proxy failed: ${err instanceof Error ? err.message : String(err)}`,
-        true,
-      );
-    }
-    const replyVer = methodReply[0];
-    const replyMethod = methodReply[1];
-    if (replyVer !== 0x05) {
-      throw new UpstreamConnectError(
-        "SOCKS5_GREETING_FAILED",
-        `Unexpected SOCKS5 version in greeting reply: 0x${(replyVer ?? 0).toString(16)}`,
-        true,
-      );
-    }
-    if (replyMethod !== 0x00) {
-      throw new UpstreamConnectError(
-        "SOCKS5_GREETING_FAILED",
-        `SOCKS5 proxy rejected NO AUTH (selected method 0x${(replyMethod ?? 0).toString(16)})`,
-        true,
-      );
-    }
+    const info = await SocksClient.createConnection({
+      proxy: {
+        host: localProxy.host,
+        port: localProxy.port,
+        type: 5,
+      },
+      command: "connect",
+      destination: {
+        host: cleanHost,
+        port: target.port,
+      },
+      timeout: remainingMs,
+      existing_socket: existingSocket,
+    });
 
-    // 2. CONNECT Request: [0x05, 0x01 (CONNECT), 0x00 (RSV), ATYP, DST.ADDR..., DST.PORT(2)]
-    const addrBuf = encodeSocks5TargetAddress(target.host);
-    const req = Buffer.allocUnsafe(3 + addrBuf.length + 2);
-    req[0] = 0x05;
-    req[1] = 0x01;
-    req[2] = 0x00;
-    addrBuf.copy(req, 3);
-    req.writeUInt16BE(target.port, 3 + addrBuf.length);
-    socket.write(req);
-
-    // 3. Reply header: [VER, REP, RSV, ATYP]
-    const replyHeader = await reader.readExact(4, deadlineMs);
-    const ver = replyHeader[0];
-    const rep = replyHeader[1] ?? 0xff;
-    const atyp = replyHeader[3];
-    if (ver !== 0x05) {
-      throw new UpstreamConnectError(
-        "SOCKS5_PROTOCOL_ERROR",
-        `Unexpected SOCKS5 version in CONNECT reply: 0x${(ver ?? 0).toString(16)}`,
-      );
-    }
-    if (rep !== 0x00) {
-      throw new UpstreamConnectError(
-        "SOCKS5_CONNECT_FAILED",
-        `SOCKS5 proxy failed to connect to ${formatHostPort(target.host, target.port)}: ${describeSocks5ReplyCode(rep)}`,
-      );
-    }
-
-    // 4. Consume variable-length BND.ADDR + 2-byte BND.PORT
-    if (atyp === 0x01) {
-      await reader.readExact(4 + 2, deadlineMs);
-    } else if (atyp === 0x04) {
-      await reader.readExact(16 + 2, deadlineMs);
-    } else if (atyp === 0x03) {
-      const lenBuf = await reader.readExact(1, deadlineMs);
-      const domainLen = lenBuf[0] ?? 0;
-      await reader.readExact(domainLen + 2, deadlineMs);
-    } else {
-      throw new UpstreamConnectError(
-        "SOCKS5_PROTOCOL_ERROR",
-        `Unsupported SOCKS5 reply ATYP: 0x${(atyp ?? 0).toString(16)}`,
-      );
-    }
-
-    // 5. Detach reader while preserving any leftover bytes
-    const initialData = reader.detach();
+    const socket = info.socket;
+    socket.pause();
 
     if (target.mode === "http") {
       return {
         socket,
-        initialData,
+        initialData: Buffer.alloc(0),
         outboundTransform: createHttpAbsoluteToOriginTransform(),
       };
     }
 
     return {
       socket,
-      initialData,
+      initialData: Buffer.alloc(0),
     };
   } catch (err) {
-    reader.detach();
-    if (!socket.destroyed) {
-      socket.destroy();
+    if (!existingSocket.destroyed) {
+      existingSocket.destroy();
     }
-    if (err instanceof UpstreamConnectError) {
-      throw err;
-    }
-    throw new UpstreamConnectError(
-      "SOCKS5_ERROR",
-      err instanceof Error ? err.message : String(err),
-    );
+    throw classifySocks5Error(err, target);
   }
 }
 
@@ -754,6 +551,52 @@ export function connectUpstream(
     return connectViaSocks5Proxy(localProxy, target, timeoutMs);
   }
   return connectViaHttpProxy(localProxy, target, timeoutMs);
+}
+
+function readSocks5GreetingReply(socket: net.Socket, deadlineMs: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    let buffered: Buffer = Buffer.alloc(0);
+    let settled = false;
+
+    const remainingMs = Math.max(1, deadlineMs - Date.now());
+    const timer = setTimeout(() => {
+      fail(new Error("SOCKS5 greeting timed out"));
+    }, remainingMs);
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+      socket.off("close", onClose);
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
+      buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
+      if (buffered.length >= 2) {
+        settled = true;
+        cleanup();
+        resolve(buffered.subarray(0, 2));
+      }
+    };
+
+    const onError = (err: Error): void => fail(err);
+    const onEnd = (): void => fail(new Error("SOCKS5 proxy closed connection during greeting"));
+    const onClose = (): void => fail(new Error("SOCKS5 proxy socket closed during greeting"));
+
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("end", onEnd);
+    socket.on("close", onClose);
+  });
 }
 
 /**
@@ -800,14 +643,13 @@ export async function probeLocalProxy(
     };
   }
 
-  // SOCKS5: verify RFC 1928 NO-AUTH greeting
-  const reader = new SocketHandshakeReader(socket);
+  // SOCKS5: verify NO-AUTH greeting [0x05, 0x01, 0x00] -> [0x05, 0x00]
   try {
+    const replyPromise = readSocks5GreetingReply(socket, deadlineMs);
     socket.write(Buffer.from([0x05, 0x01, 0x00]));
-    const reply = await reader.readExact(2, deadlineMs);
+    const reply = await replyPromise;
     const ver = reply[0];
     const method = reply[1];
-    reader.detach();
     socket.destroy();
 
     if (ver !== 0x05 || method !== 0x00) {
@@ -832,7 +674,6 @@ export async function probeLocalProxy(
       error: null,
     };
   } catch (err) {
-    reader.detach();
     socket.destroy();
     return {
       timestamp: Date.now(),

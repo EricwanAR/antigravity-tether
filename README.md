@@ -10,6 +10,7 @@
 
 - **100% 纯 TypeScript / Node.js，零原生二进制依赖**
   - 不使用 `mgraftcp`、`libdnsredir.so` 或任何 Go/C++ 预编译二进制，彻底免去跨架构（x86_64 / arm64）与 glibc 兼容烦恼。
+  - 基于 Node.js 原生标准库（`node:http`、`net.BlockList` 等）与内置打包的纯 JS `socks` 客户端，构建为独立的自包含 CJS 产物，`.vsix` 包内零 `node_modules/` 目录。
   - 基于 VS Code `asExternalUri` 单条 TCP 连接的自定义二进制多路复用协议（`ATTH` 16 字节帧头、512 KiB 流控窗口、完整 `FIN` 半关闭支持、25s/15s 心跳），实测吞吐可达 **~100 MB/s**。
   - 数据面完全隔离在独立 Node.js Worker 子进程中运行，对 Extension Host 事件循环的开销 **< 0.2 ms**。
 - **绝不修改 `~/.ssh/config`**
@@ -73,10 +74,10 @@
 
 ```bash
 # 1. 在本地终端安装本地端扩展
-antigravity --install-extension ./antigravity-tether-local-0.1.2.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.0.vsix
 
 # 2. 在远程 SSH 主机（或连接到远程后的终端）安装远程端扩展
-antigravity --install-extension ./antigravity-tether-remote-0.1.2.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.0.vsix
 ```
 
 #### 通过图形界面安装

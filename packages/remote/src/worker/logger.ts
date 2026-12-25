@@ -17,6 +17,18 @@ export interface DaemonLoggerOptions {
   onEmit?: (entry: DaemonLogEntry) => void;
 }
 
+export interface DaemonLoggerHealthInfo {
+  logFilePath: string;
+  level: LogLevel;
+  exists: boolean;
+  sizeBytes: number;
+  maxBytes: number;
+  mode: number | null;
+  modeOk: boolean;
+  lastWriteError: string | null;
+  lastRotateError: string | null;
+}
+
 const LOG_LEVEL_WEIGHT: Record<LogLevel, number> = {
   debug: 0,
   info: 1,
@@ -25,10 +37,13 @@ const LOG_LEVEL_WEIGHT: Record<LogLevel, number> = {
 };
 
 /**
- * Dual-track logger for the detached remote proxy daemon:
- * 1. Persists `0600` timestamped lines to `logFilePath` with automatic size-based rotation
- *    (`logFilePath` -> `${logFilePath}.1`, keeping 1 backup).
- * 2. Retains an in-memory ring buffer of recent entries and invokes `onEmit` so live logs
+ * Dual-track asynchronous logger for the detached remote proxy daemon:
+ * 1. Maintains a persistent `0600` file descriptor with a single in-flight async `fs.write`
+ *    drain loop and automatic size-based rotation (`logFilePath` -> `${logFilePath}.1`, keeping 1 backup),
+ *    so high-volume logging never blocks the data-plane event loop.
+ * 2. Exposes `flushSync()` / `closeSync()` so graceful shutdown and fatal crash handlers
+ *    (`SIGTERM`, `SIGINT`, `uncaughtException`, `unhandledRejection`) never lose final log lines.
+ * 3. Retains an in-memory ring buffer of recent entries and invokes `onEmit` so live logs
  *    stream over Unix Domain Socket to VS Code's `LogOutputChannel`.
  *
  * Pure Node.js (zero `vscode` imports) and guaranteed never to throw on filesystem errors.
@@ -41,8 +56,15 @@ export class DaemonLogger {
 
   private level: LogLevel;
   private readonly recent: DaemonLogEntry[] = [];
+  private readonly queue: Buffer[] = [];
+  private fd: number | null = null;
+  private writing = false;
+  private closed = false;
+  private closePending = false;
+  private initializedDir = false;
   private currentFileBytes = 0;
-  private initializedFile = false;
+  private lastWriteError: string | null = null;
+  private lastRotateError: string | null = null;
 
   constructor(options: DaemonLoggerOptions) {
     this.logFilePath = options.logFilePath;
@@ -53,7 +75,9 @@ export class DaemonLogger {
 
     try {
       const stat = fs.statSync(this.logFilePath);
-      this.currentFileBytes = stat.size;
+      if (stat.isFile()) {
+        this.currentFileBytes = stat.size;
+      }
     } catch {
       this.currentFileBytes = 0;
     }
@@ -78,11 +102,52 @@ export class DaemonLogger {
   getFileSizeBytes(): number {
     try {
       const stat = fs.statSync(this.logFilePath);
-      this.currentFileBytes = stat.size;
-      return stat.size;
+      if (stat.isFile()) {
+        this.currentFileBytes = stat.size;
+        return stat.size;
+      }
     } catch {
-      return this.currentFileBytes;
+      // Fall back to tracked count
     }
+    return this.currentFileBytes;
+  }
+
+  getHealthInfo(): DaemonLoggerHealthInfo {
+    let exists = false;
+    let sizeBytes = this.currentFileBytes;
+    let mode: number | null = null;
+    let modeOk = true;
+
+    try {
+      const stat = fs.statSync(this.logFilePath);
+      if (stat.isFile()) {
+        exists = true;
+        sizeBytes = stat.size;
+        this.currentFileBytes = stat.size;
+        mode = stat.mode & 0o777;
+        modeOk = process.platform === "win32" ? true : mode === 0o600;
+      } else {
+        exists = true;
+        mode = stat.mode & 0o777;
+        modeOk = false;
+      }
+    } catch {
+      exists = false;
+      mode = null;
+      modeOk = true;
+    }
+
+    return {
+      logFilePath: this.logFilePath,
+      level: this.level,
+      exists,
+      sizeBytes,
+      maxBytes: this.maxBytes,
+      mode,
+      modeOk,
+      lastWriteError: this.lastWriteError,
+      lastRotateError: this.lastRotateError,
+    };
   }
 
   getRecentLogs(limit?: number): DaemonLogEntry[] {
@@ -108,7 +173,12 @@ export class DaemonLogger {
       this.recent.splice(0, this.recent.length - this.maxRecentEntries);
     }
 
-    this.writeLineToFile(timestamp, level, message);
+    const iso = new Date(timestamp).toISOString();
+    const buf = Buffer.from(`${iso} [${level.toUpperCase()}] ${message}\n`, "utf8");
+    if (!this.closed) {
+      this.queue.push(buf);
+      this.drainAsync();
+    }
 
     try {
       this.onEmit?.(entry);
@@ -133,31 +203,156 @@ export class DaemonLogger {
     this.log("error", message);
   }
 
-  private writeLineToFile(timestamp: number, level: LogLevel, message: string): void {
-    const iso = new Date(timestamp).toISOString();
-    const line = `${iso} [${level.toUpperCase()}] ${message}\n`;
-    const buf = Buffer.from(line, "utf8");
+  /**
+   * Synchronously flushes all queued log lines directly to disk (rotating safely if needed).
+   * Intended for graceful shutdown, `SIGTERM`/`SIGINT`, `uncaughtException`, `unhandledRejection`,
+   * and deterministic test assertions. Never throws.
+   */
+  flushSync(): void {
+    while (this.queue.length > 0) {
+      const batch = this.takeNextBatch();
+      if (batch === null) {
+        break;
+      }
+
+      if (this.currentFileBytes > 0 && this.currentFileBytes + batch.length > this.maxBytes) {
+        this.rotateFileSync();
+      }
+
+      const fd = this.ensureFdSync();
+      if (fd === null) {
+        // Cannot open file (error already recorded); drop remaining queue to avoid spin
+        this.queue.length = 0;
+        return;
+      }
+
+      try {
+        let offset = 0;
+        while (offset < batch.length) {
+          const written = fs.writeSync(fd, batch, offset, batch.length - offset);
+          if (written <= 0) {
+            break;
+          }
+          offset += written;
+          this.currentFileBytes += written;
+        }
+        this.lastWriteError = null;
+      } catch (err) {
+        this.lastWriteError = err instanceof Error ? err.message : String(err);
+        this.closeFdSync();
+        this.queue.length = 0;
+        return;
+      }
+    }
+  }
+
+  /**
+   * Synchronously flushes pending entries and closes the persistent log file descriptor.
+   */
+  closeSync(): void {
+    this.flushSync();
+    this.closed = true;
+    if (this.writing) {
+      this.closePending = true;
+    } else {
+      this.closeFdSync();
+    }
+  }
+
+  private takeNextBatch(): Buffer | null {
+    const first = this.queue.shift();
+    if (!first) {
+      return null;
+    }
+
+    // Coalesce consecutive queued lines while respecting rotation boundary (maxBytes)
+    const maxBatchBytes = Math.min(64 * 1024, this.maxBytes);
+    let total = first.length;
+    const chunks: Buffer[] = [first];
+
+    while (this.queue.length > 0) {
+      const peek = this.queue[0];
+      if (!peek) {
+        break;
+      }
+      if (total + peek.length > maxBatchBytes) {
+        break;
+      }
+      if (this.currentFileBytes > 0 && this.currentFileBytes + total + peek.length > this.maxBytes) {
+        break;
+      }
+      this.queue.shift();
+      chunks.push(peek);
+      total += peek.length;
+    }
+
+    return chunks.length === 1 ? first : Buffer.concat(chunks, total);
+  }
+
+  private drainAsync(): void {
+    if (this.writing || this.closed || this.queue.length === 0) {
+      return;
+    }
+
+    const batch = this.takeNextBatch();
+    if (batch === null) {
+      return;
+    }
+
+    if (this.currentFileBytes > 0 && this.currentFileBytes + batch.length > this.maxBytes) {
+      this.rotateFileSync();
+    }
+
+    const fd = this.ensureFdSync();
+    if (fd === null) {
+      // Open failed (lastWriteError already recorded synchronously); discard pending lines
+      this.queue.length = 0;
+      return;
+    }
+
+    this.writing = true;
+    fs.write(fd, batch, 0, batch.length, null, (err, bytesWritten) => {
+      this.writing = false;
+
+      if (err) {
+        this.lastWriteError = err.message;
+        this.closeFdSync();
+      } else {
+        this.lastWriteError = null;
+        this.currentFileBytes += bytesWritten;
+        if (bytesWritten < batch.length) {
+          this.queue.unshift(batch.subarray(bytesWritten));
+        }
+      }
+
+      if (this.closePending || this.closed) {
+        this.closePending = false;
+        this.closeFdSync();
+        return;
+      }
+
+      if (this.queue.length > 0) {
+        this.drainAsync();
+      }
+    });
+  }
+
+  private ensureFdSync(): number | null {
+    if (this.fd !== null) {
+      return this.fd;
+    }
 
     try {
-      if (!this.initializedFile) {
+      if (!this.initializedDir) {
         const dir = path.dirname(this.logFilePath);
         if (dir && dir !== ".") {
           fs.mkdirSync(dir, { recursive: true });
         }
-        this.initializedFile = true;
-      }
-
-      if (this.currentFileBytes > 0 && this.currentFileBytes + buf.length > this.maxBytes) {
-        this.rotateFile();
+        this.initializedDir = true;
       }
 
       const existed = fs.existsSync(this.logFilePath);
       const fd = fs.openSync(this.logFilePath, "a", 0o600);
-      try {
-        fs.writeSync(fd, buf);
-      } finally {
-        fs.closeSync(fd);
-      }
       if (!existed) {
         try {
           fs.chmodSync(this.logFilePath, 0o600);
@@ -165,20 +360,43 @@ export class DaemonLogger {
           // Best-effort on non-POSIX filesystems
         }
       }
-      this.currentFileBytes += buf.length;
-    } catch {
-      // Never throw on filesystem errors
+      try {
+        const stat = fs.fstatSync(fd);
+        this.currentFileBytes = stat.size;
+      } catch {
+        // Keep tracked count
+      }
+      this.fd = fd;
+      this.lastWriteError = null;
+      return fd;
+    } catch (err) {
+      this.lastWriteError = err instanceof Error ? err.message : String(err);
+      return null;
     }
   }
 
-  private rotateFile(): void {
+  private closeFdSync(): void {
+    if (this.fd !== null) {
+      const fd = this.fd;
+      this.fd = null;
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  private rotateFileSync(): void {
+    this.closeFdSync();
+
     const backupPath = `${this.logFilePath}.1`;
     try {
       if (fs.existsSync(backupPath)) {
         fs.unlinkSync(backupPath);
       }
-    } catch {
-      // Ignore cleanup failure
+    } catch (err) {
+      this.lastRotateError = err instanceof Error ? err.message : String(err);
     }
 
     try {
@@ -190,8 +408,9 @@ export class DaemonLogger {
           // Best-effort
         }
       }
-    } catch {
-      // Ignore rename failure
+      this.lastRotateError = null;
+    } catch (err) {
+      this.lastRotateError = err instanceof Error ? err.message : String(err);
     }
 
     this.currentFileBytes = 0;

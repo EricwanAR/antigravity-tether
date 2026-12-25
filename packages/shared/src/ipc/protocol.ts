@@ -350,6 +350,8 @@ export type LocalWorkerToExtMessage =
       type: "STATUS_RESULT";
       requestId?: string;
       status: LocalWorkerStatus;
+      error?: string;
+      fatal?: boolean;
     }
   | {
       type: "LOG";

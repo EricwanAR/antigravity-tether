@@ -46,7 +46,9 @@ export interface PanelHostBridge {
   onSetLogLevel: (level: LogLevel) => Promise<void>;
   onSaveLocalProxy: (config: LocalProxyConfig) => Promise<LocalProbeResult | null>;
   onProbeLocalProxy: () => Promise<LocalProbeResult | null>;
-  onSaveRemoteSettings: (settings: RemoteSettingsUpdate) => Promise<{ restarted: boolean }>;
+  onSaveRemoteSettings: (
+    settings: RemoteSettingsUpdate,
+  ) => Promise<{ restarted: boolean; pendingEnable?: boolean }>;
   onReconnect: () => Promise<void>;
   onRunDiagnostics: () => Promise<FullDiagnosticsReport>;
   onCopyDiagnosticsReport: () => Promise<void>;
@@ -1919,12 +1921,16 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
           .then(
             (res) => {
               const text = isZh
-                ? res.restarted
-                  ? "已保存远端参数并重启守护进程重连"
-                  : "已保存远端参数并同步至守护进程"
-                : res.restarted
-                  ? "Remote settings saved; daemon restarted"
-                  : "Remote settings saved and synced";
+                ? res.pendingEnable
+                  ? "已保存远端参数，将在下次启用时生效"
+                  : res.restarted
+                    ? "已保存远端参数并重启守护进程重连"
+                    : "已保存远端参数并同步至守护进程"
+                : res.pendingEnable
+                  ? "Remote settings saved; will take effect on next enable"
+                  : res.restarted
+                    ? "Remote settings saved; daemon restarted"
+                    : "Remote settings saved and synced";
               postSaveResult("remote", msg.requestId, true, text);
             },
             (err: unknown) => {

@@ -40,8 +40,10 @@ export interface DetailedClassificationResult {
   pid?: number;
   exe?: string | null;
   reason: string;
-  /** True when `/proc` missed core PIDs and skipped refresh solely due to cooldown (do not cache as terminal). */
+  /** True when `/proc` missed core PIDs and skipped refresh solely due to cooldown (provisional `"terminal"`, not cached). */
   cooldownUnverified?: boolean;
+  /** Remaining cooldown duration in ms before a shared core-PID refresh can verify this socket. */
+  retryAfterMs?: number;
 }
 
 export interface TrackedCorePidInfo {
@@ -77,8 +79,8 @@ type InodeLookupResult =
 
 type PidLookupOutcome =
   | { kind: "ide-agy"; pid: number }
-  | { kind: "terminal" }
-  | { kind: "indeterminate"; reason: string; cooldownUnverified?: boolean };
+  | { kind: "terminal"; cooldownUnverified?: boolean; retryAfterMs?: number }
+  | { kind: "indeterminate"; reason: string };
 
 interface ResolvedGeminiPaths {
   geminiDirs: string[];
@@ -812,13 +814,15 @@ export class ProcClassifier {
     if (outcome.kind === "terminal") {
       return {
         trafficClass: "terminal",
-        reason: "proc-non-core",
+        reason: outcome.cooldownUnverified ? "proc-cooldown-unverified" : "proc-non-core",
+        ...(outcome.cooldownUnverified
+          ? { cooldownUnverified: true, retryAfterMs: outcome.retryAfterMs }
+          : {}),
       };
     }
     return {
       trafficClass: null,
       reason: outcome.reason,
-      ...(outcome.cooldownUnverified ? { cooldownUnverified: true } : {}),
     };
   }
 
@@ -910,10 +914,14 @@ export class ProcClassifier {
     }
 
     if (skippedRefreshDueToCooldown) {
+      // H5: Never return `null` (which triggers domain-whitelist fallback) purely due to
+      // internal refresh cooldown! Keep provisional `"terminal"` without caching in inodeCache,
+      // and surface `retryAfterMs` so http-proxy can await one coalesced refresh before routing.
+      const retryAfterMs = Math.max(1, this.missRefreshCooldownMs - (now - this.lastMissRefreshAt));
       return {
-        kind: "indeterminate",
-        reason: "proc-cooldown-unverified",
+        kind: "terminal",
         cooldownUnverified: true,
+        retryAfterMs,
       };
     }
 

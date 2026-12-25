@@ -775,24 +775,17 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     if (this.tunnelSession) {
       const s = this.tunnelSession;
       this.tunnelSession = null;
-      // H3: Force-destroy underlying tunnel socket so an allowHalfOpen peer cannot block tunnelServer.close()
+      // Force-destroy active tunnel session; `allTunnelSockets` below catches all pending/replaced ones too
       s.destroy();
     }
 
-    // Destroy any pending unauthenticated tunnel sockets (Practical Tip #3)
-    for (const unauthSock of this.pendingUnauthTunnelSockets) {
-      if (!unauthSock.destroyed) {
-        unauthSock.destroy();
-      }
-    }
     this.pendingUnauthTunnelSockets.clear();
-
-    // H3: Destroy any remaining tracked tunnel sockets (e.g. previously replaced sessions still half-open)
     for (const tunnelSock of this.allTunnelSockets) {
       if (!tunnelSock.destroyed) {
         tunnelSock.destroy();
       }
     }
+    this.allTunnelSockets.clear();
 
     // H3: Destroy EVERY accepted UDS socket (including pre-HELLO and upgrade sockets)
     for (const sock of this.acceptedUdsSockets) {
@@ -838,7 +831,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       udsClosePromise = this.closeServer(this.udsServer);
     }
 
-    if (this.activeProxySockets.size > 0 || this.allTunnelSockets.size > 0) {
+    if (this.activeProxySockets.size > 0) {
       await this.waitForSocketsDrain(this.shutdownDrainTimeoutMs);
       for (const sock of this.activeProxySockets) {
         if (!sock.destroyed) {
@@ -846,12 +839,6 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
         }
       }
       this.activeProxySockets.clear();
-      for (const sock of this.allTunnelSockets) {
-        if (!sock.destroyed) {
-          sock.destroy();
-        }
-      }
-      this.allTunnelSockets.clear();
     }
 
     await Promise.all([proxyClosePromise, tunnelClosePromise, udsClosePromise]);

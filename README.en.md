@@ -74,10 +74,10 @@ Download both artifacts from Releases:
 
 ```bash
 # 1. Install the local extension on your local machine
-antigravity --install-extension ./antigravity-tether-local-0.2.1.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.2.vsix
 
 # 2. Install the remote extension on your SSH host (or from a connected remote terminal)
-antigravity --install-extension ./antigravity-tether-remote-0.2.1.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.2.vsix
 ```
 
 #### Via Extensions UI

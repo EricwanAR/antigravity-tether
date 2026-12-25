@@ -74,10 +74,10 @@
 
 ```bash
 # 1. 在本地终端安装本地端扩展
-antigravity --install-extension ./antigravity-tether-local-0.2.1.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.2.vsix
 
 # 2. 在远程 SSH 主机（或连接到远程后的终端）安装远程端扩展
-antigravity --install-extension ./antigravity-tether-remote-0.2.1.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.2.vsix
 ```
 
 #### 通过图形界面安装

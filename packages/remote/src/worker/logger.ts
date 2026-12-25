@@ -85,17 +85,15 @@ export class DaemonLogger {
   private droppedCount = 0;
 
   private fd: number | null = null;
-  private writing = false;
+  private drainPromise: Promise<void> | null = null;
   private closing = false;
   private closed = false;
-  private closePending = false;
   private fileWritesDisabled = false;
   private initializedDir = false;
   private currentFileBytes = 0;
   private lastWriteError: string | null = null;
   private lastRotateError: string | null = null;
   private drainImmediate: ReturnType<typeof setImmediate> | null = null;
-  private drainWaiters: Array<() => void> = [];
 
   constructor(options: DaemonLoggerOptions) {
     this.logFilePath = options.logFilePath;
@@ -136,7 +134,6 @@ export class DaemonLogger {
     try {
       const stat = fs.lstatSync(this.logFilePath);
       if (stat.isFile()) {
-        this.currentFileBytes = stat.size;
         return stat.size;
       }
     } catch {
@@ -156,7 +153,6 @@ export class DaemonLogger {
       if (stat.isFile()) {
         exists = true;
         sizeBytes = stat.size;
-        this.currentFileBytes = stat.size;
         mode = stat.mode & 0o777;
         modeOk = process.platform === "win32" ? true : mode === 0o600;
       } else {
@@ -240,7 +236,7 @@ export class DaemonLogger {
   }
 
   /**
-   * M7(b): Cleanly awaits completion of any in-flight async `fs.write` and all queued
+   * Cleanly awaits completion of any in-flight async `fs.write` and all queued
    * log batches in strict FIFO order without racing synchronous writes on the same FD.
    */
   async flush(): Promise<void> {
@@ -248,71 +244,53 @@ export class DaemonLogger {
       clearImmediate(this.drainImmediate);
       this.drainImmediate = null;
     }
-
-    if (!this.writing && this.queue.length > 0 && !this.fileWritesDisabled && !this.closed) {
-      this.drainAsync();
+    if (!this.drainPromise && this.queue.length > 0 && !this.fileWritesDisabled && !this.closed) {
+      this.startDrain();
     }
-
-    if (!this.writing && (this.queue.length === 0 || this.fileWritesDisabled || this.closed)) {
-      return;
+    if (this.drainPromise) {
+      await this.drainPromise;
     }
-
-    await new Promise<void>((resolve) => {
-      this.drainWaiters.push(resolve);
-    });
   }
 
   /**
-   * M7(b): Gracefully stops accepting new disk writes, awaits full FIFO flush of any
+   * Gracefully stops accepting new disk writes, awaits full FIFO flush of any
    * in-flight and queued log batches, and closes the persistent log FD.
    */
   async close(): Promise<void> {
     this.closing = true;
     await this.flush();
     this.closed = true;
-    this.closePending = false;
     this.closeFdSync();
   }
 
   /**
-   * Emergency synchronous flush strictly for crash handlers (`uncaughtException`) and
-   * synchronous test assertions. Never throws.
-   *
-   * When no async `fs.write` is currently in flight (`!this.writing`), flushes all queued
-   * batches synchronously in strict FIFO order with safe rotation. If an async write IS
-   * currently in flight, avoids rotating or closing the live FD to prevent `EBADF`.
+   * Best-effort synchronous flush for fatal crash handlers (`uncaughtException`) and
+   * synchronous assertions. Never throws.
    */
   flushSync(): void {
     if (this.drainImmediate !== null) {
       clearImmediate(this.drainImmediate);
       this.drainImmediate = null;
     }
-
     if (this.fileWritesDisabled) {
       this.clearQueue();
       return;
     }
 
+    const asyncInFlight = this.drainPromise !== null;
     while (this.queue.length > 0) {
       const batch = this.takeNextBatch();
       if (batch === null) {
         break;
       }
-
-      if (
-        !this.writing &&
-        this.currentFileBytes > 0 &&
-        this.currentFileBytes + batch.length > this.maxBytes
-      ) {
+      if (!asyncInFlight && this.currentFileBytes > 0 && this.currentFileBytes + batch.length > this.maxBytes) {
         this.rotateFileSync();
       }
-
       const fd = this.ensureFdSync();
       if (fd === null) {
         this.clearQueue();
         return;
       }
-
       try {
         let offset = 0;
         while (offset < batch.length) {
@@ -326,7 +304,7 @@ export class DaemonLogger {
         this.lastWriteError = null;
       } catch (err) {
         this.lastWriteError = err instanceof Error ? err.message : String(err);
-        if (!this.writing) {
+        if (!asyncInFlight) {
           this.closeFdSync();
         }
         this.clearQueue();
@@ -342,11 +320,8 @@ export class DaemonLogger {
     this.closing = true;
     this.flushSync();
     this.closed = true;
-    if (this.writing) {
-      this.closePending = true;
-    } else {
+    if (!this.drainPromise) {
       this.closeFdSync();
-      this.resolveDrainWaiters();
     }
   }
 
@@ -398,25 +373,14 @@ export class DaemonLogger {
   }
 
   private scheduleDrain(): void {
-    if (this.writing || this.drainImmediate !== null || this.fileWritesDisabled || this.closed) {
+    if (this.drainPromise || this.drainImmediate !== null || this.fileWritesDisabled || this.closed) {
       return;
     }
     this.drainImmediate = setImmediate(() => {
       this.drainImmediate = null;
-      this.drainAsync();
+      this.startDrain();
     });
     this.drainImmediate.unref?.();
-  }
-
-  private resolveDrainWaiters(): void {
-    if (this.drainWaiters.length === 0) {
-      return;
-    }
-    const waiters = this.drainWaiters;
-    this.drainWaiters = [];
-    for (const resolve of waiters) {
-      resolve();
-    }
   }
 
   private takeNextBatch(): Buffer | null {
@@ -454,103 +418,69 @@ export class DaemonLogger {
     return chunks.length === 1 ? first.buf : Buffer.concat(chunks, total);
   }
 
-  private drainAsync(): void {
-    if (this.writing || this.closed || this.fileWritesDisabled) {
-      if (!this.writing && (this.closed || this.fileWritesDisabled || this.queue.length === 0)) {
-        this.resolveDrainWaiters();
-      }
-      return;
-    }
-
-    if (this.queue.length === 0) {
-      if (this.closing || this.closePending) {
-        this.closePending = false;
-        this.closed = true;
-        this.closeFdSync();
-      }
-      this.resolveDrainWaiters();
-      return;
-    }
-
-    const batch = this.takeNextBatch();
-    if (batch === null) {
-      this.resolveDrainWaiters();
-      return;
-    }
-
-    // Rotation runs strictly while `!this.writing` so it is never interleaved with an in-flight write
-    if (this.currentFileBytes > 0 && this.currentFileBytes + batch.length > this.maxBytes) {
-      this.rotateFileSync();
-    }
-
-    const fd = this.ensureFdSync();
-    if (fd === null) {
-      // Open/security check failed (lastWriteError already recorded synchronously); discard pending lines
-      this.clearQueue();
-      this.resolveDrainWaiters();
-      return;
-    }
-
-    this.writing = true;
-
-    const writeRemainder = (offset: number): void => {
-      this.writeAsync(fd, batch, offset, batch.length - offset, null, (err, bytesWritten) => {
-        if (err) {
-          this.writing = false;
-          this.lastWriteError = err.message;
-          this.closeFdSync();
-          this.clearQueue();
-          if (this.closing || this.closePending || this.closed) {
-            this.closePending = false;
-            this.closed = true;
+  private writeBatchAsync(fd: number, batch: Buffer): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const writeRemainder = (offset: number): void => {
+        this.writeAsync(fd, batch, offset, batch.length - offset, null, (err, bytesWritten) => {
+          if (err) {
+            reject(err);
+            return;
           }
-          this.resolveDrainWaiters();
-          return;
+          if (bytesWritten <= 0) {
+            reject(new Error("Log write returned 0 bytes"));
+            return;
+          }
+          this.lastWriteError = null;
+          this.currentFileBytes += bytesWritten;
+          const nextOffset = offset + bytesWritten;
+          if (nextOffset < batch.length) {
+            writeRemainder(nextOffset);
+            return;
+          }
+          resolve();
+        });
+      };
+      writeRemainder(0);
+    });
+  }
+
+  private startDrain(): void {
+    if (this.drainPromise || this.closed || this.fileWritesDisabled) {
+      return;
+    }
+    const run = (async (): Promise<void> => {
+      try {
+        while (!this.closed && !this.fileWritesDisabled && this.queue.length > 0) {
+          const batch = this.takeNextBatch();
+          if (batch === null) {
+            break;
+          }
+          if (this.currentFileBytes > 0 && this.currentFileBytes + batch.length > this.maxBytes) {
+            this.rotateFileSync();
+          }
+          const fd = this.ensureFdSync();
+          if (fd === null) {
+            this.clearQueue();
+            return;
+          }
+          try {
+            await this.writeBatchAsync(fd, batch);
+          } catch (err) {
+            this.lastWriteError = err instanceof Error ? err.message : String(err);
+            this.closeFdSync();
+            this.clearQueue();
+            return;
+          }
         }
-
-        if (bytesWritten <= 0) {
-          this.writing = false;
-          this.lastWriteError = "Log write returned 0 bytes";
-          this.closeFdSync();
-          this.clearQueue();
-          this.resolveDrainWaiters();
-          return;
-        }
-
-        this.lastWriteError = null;
-        this.currentFileBytes += bytesWritten;
-        const nextOffset = offset + bytesWritten;
-
-        // M7(b): Handle short writes cleanly in-place before moving to next batch or rotating
-        if (nextOffset < batch.length) {
-          writeRemainder(nextOffset);
-          return;
-        }
-
-        this.writing = false;
-
-        if (this.closePending || this.closed) {
-          this.closePending = false;
+      } finally {
+        this.drainPromise = null;
+        if (this.closing || this.closed) {
           this.closed = true;
           this.closeFdSync();
-          this.resolveDrainWaiters();
-          return;
         }
-
-        if (this.queue.length > 0 && !this.fileWritesDisabled) {
-          this.drainAsync();
-          return;
-        }
-
-        if (this.closing) {
-          this.closed = true;
-          this.closeFdSync();
-        }
-        this.resolveDrainWaiters();
-      });
-    };
-
-    writeRemainder(0);
+      }
+    })();
+    this.drainPromise = run;
   }
 
   private ensureFdSync(): number | null {

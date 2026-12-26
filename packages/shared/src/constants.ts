@@ -3,6 +3,7 @@
  */
 
 import { join } from "node:path";
+import type { LogLevel, RoutingMode } from "./types.ts";
 
 export const PUBLISHER = "ericwanar" as const;
 export const LOCAL_EXTENSION_ID = "ericwanar.antigravity-tether-local" as const;
@@ -47,6 +48,17 @@ export const DEFAULT_TUNNEL_PORT = 17891 as const;
 export const DEFAULT_PROXY_AGENT_TERMINAL = false as const;
 export const DEFAULT_ROUTING_MODE = "auto" as const;
 export const DEFAULT_LOG_LEVEL = "info" as const;
+
+export function normalizeRoutingMode(value: unknown): RoutingMode {
+  return value === "domain" ? "domain" : DEFAULT_ROUTING_MODE;
+}
+
+export function normalizeLogLevel(value: unknown): LogLevel {
+  if (value === "debug" || value === "info" || value === "warn" || value === "error") {
+    return value;
+  }
+  return DEFAULT_LOG_LEVEL;
+}
 export const DEFAULT_REMOTE_IDLE_TIMEOUT_MINUTES = 15 as const;
 export const DEFAULT_BOOT_QUEUE_TIMEOUT_MS = 12_000 as const;
 export const DEFAULT_AUTO_CONFIGURE_HTTP_PROXY = true as const;

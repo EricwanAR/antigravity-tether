@@ -408,14 +408,3 @@ export function mergeNoProxyEntries(
 
   return { merged, added };
 }
-
-/**
- * Merges an existing NO_PROXY string with required entries, preserving existing user
- * entries and avoiding case-insensitive duplicates.
- */
-export function mergeNoProxy(
-  existing: string | undefined,
-  required: readonly string[] = DEFAULT_NO_PROXY,
-): string {
-  return mergeNoProxyEntries(existing, required).merged.join(",");
-}

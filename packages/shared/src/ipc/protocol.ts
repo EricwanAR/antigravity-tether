@@ -194,6 +194,10 @@ export interface RemoteHelloMessage {
   requestId?: string;
   windowId: string;
   pid: number;
+  ppid?: number;
+  execPath?: string;
+  extensionPath?: string;
+  extensionVersion?: string;
   protocolVersion: number;
   config?: Partial<RemoteRuntimeConfig>;
   expectedProxyPort?: number;
@@ -339,7 +343,6 @@ export type LocalExtToWorkerMessage =
       type: "SHUTDOWN";
       requestId?: string;
       reason?: string;
-      onlyIfSoleWindowId?: string;
     };
 
 export type LocalWorkerToExtMessage =

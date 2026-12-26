@@ -196,11 +196,12 @@ function validateVsix(
     }
   }
 
-  // 3. Required compiled bundles exist, inflate cleanly, and match freshly built disk bytes
+  // 3. Required compiled bundles & extension icon exist, inflate cleanly, and match disk bytes
   for (const requiredFile of [
     "extension/dist/extension.js",
     "extension/dist/panel.js",
     requiredWorker,
+    "extension/assets/icon.png",
   ]) {
     const bundleEntry = byName.get(requiredFile);
     if (!bundleEntry) {

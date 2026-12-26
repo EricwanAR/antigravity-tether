@@ -6,6 +6,11 @@
   "version": "0.2.4",
   "license": "MIT",
   "author": "EricwanAR",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#0d0d0d",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/EricwanAR/antigravity-tether"

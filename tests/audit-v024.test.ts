@@ -1,23 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import {
-  ensureRemoteDaemon,
-  LegacyDaemonConflictError,
-} from "../packages/remote/src/early-bind.ts";
 import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-worker.ts";
 import {
-  compareSemver,
   DEFAULT_NO_PROXY,
   getDaemonSocketPath,
-  getLegacyDaemonSocketPath,
   mergeNoProxyEntries,
   MuxSession,
   NdjsonFramer,
-  parseSemver,
   PROTOCOL_VERSION,
   sendNdjson,
   tokenFromHex,
@@ -78,269 +71,11 @@ function connectUds(socketPath: string): Promise<{
   });
 }
 
-/**
- * Faithfully reproduces the historical v0.2.2 (`d2ba0ab`) legacy daemon UDS + TCP lifecycle:
- * - Starts with `daemonExtensionVersion = initialVersion` (which is `null` if never HELLO'd).
- * - When `daemonExtensionVersion === null`, a newer incoming HELLO adopts that version instead of exiting.
- * - When `daemonExtensionVersion !== null` and incoming semver is newer, sends `SHUTTING_DOWN`,
- *   ends the client socket, and after `shutdownDelayMs` closes TCP + unlinks the flat legacy UDS.
- */
-async function startLegacy022DaemonStub(options: {
-  proxyPort: number;
-  socketPath: string;
-  initialVersion: string | null;
-  shutdownDelayMs?: number;
-}): Promise<{ isStopped: () => boolean; stop: () => Promise<void> }> {
-  let daemonVersion = options.initialVersion;
-  let stopping = false;
-  const openSockets = new Set<net.Socket>();
-
-  const tcpSrv = net.createServer((s) => s.destroy());
-  await new Promise<void>((res, rej) => {
-    tcpSrv.once("error", rej);
-    tcpSrv.listen(options.proxyPort, "127.0.0.1", () => res());
-  });
-
-  const closeAll = async (): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    if (options.shutdownDelayMs && options.shutdownDelayMs > 0) {
-      await new Promise((r) => setTimeout(r, options.shutdownDelayMs));
-    }
-    for (const s of openSockets) {
-      s.destroy();
-    }
-    openSockets.clear();
-    await Promise.all([
-      new Promise<void>((r) => tcpSrv.close(() => r())),
-      new Promise<void>((r) => udsSrv.close(() => r())),
-    ]);
+describe("v0.2.4 Suite 1 — Boot-time daemon semver upgrade step-aside (M5)", () => {
+  it("fresh daemon initialized with extensionVersion steps aside immediately for newer HELLO without prior HELLO", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "at-v024-m5-"));
     try {
-      rmSync(options.socketPath, { force: true });
-    } catch {
-      // Ignore already unlinked
-    }
-  };
-
-  const udsSrv = net.createServer((sock) => {
-    openSockets.add(sock);
-    sock.once("close", () => openSockets.delete(sock));
-    const framer = new NdjsonFramer({
-      onMessage: (raw) => {
-        const msg = raw as { type?: string; extensionVersion?: string };
-        if (msg?.type !== "HELLO") return;
-        if (msg.extensionVersion) {
-          if (daemonVersion === null) {
-            // Historical v0.2.2 behavior: first HELLO sets version and does NOT step aside!
-            daemonVersion = msg.extensionVersion;
-          } else {
-            const cur = parseSemver(daemonVersion);
-            const inc = parseSemver(msg.extensionVersion);
-            if (cur && inc && compareSemver(inc, cur) > 0) {
-              sendNdjson(sock, { type: "SHUTTING_DOWN", reason: "extension-upgrade" });
-              sock.end();
-              void closeAll();
-              return;
-            }
-          }
-        }
-        sendNdjson(sock, {
-          type: "WELCOME",
-          daemonPid: process.pid,
-          protocolVersion: PROTOCOL_VERSION,
-          role: "leader",
-          tokenHex: "",
-          tunnelPort: options.proxyPort + 1,
-          proxyPort: options.proxyPort,
-          status: {},
-        });
-      },
-    });
-    sock.on("data", (c: Buffer) => framer.push(c));
-    sock.on("error", () => {});
-  });
-  await new Promise<void>((res, rej) => {
-    udsSrv.once("error", rej);
-    udsSrv.listen(options.socketPath, () => res());
-  });
-
-  return {
-    isStopped: () => stopping,
-    stop: closeAll,
-  };
-}
-
-describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Option 1B & M5)", () => {
-  it("hands over a real 0.2.2-semantics daemon into the 0700 private dir, rejects uninitialized 0.2.2 sockets, and ignores symlinks", async () => {
-    const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-    const legacyBase = mkdtempSync(join(tmpdir(), "at-v024-leg-"));
-
-    try {
-      // 1a. Historical v0.2.2 daemon (previously HELLO'd at 0.2.2, 0 active windows) steps aside for 0.2.4 nudge
-      const p1 = await allocFreePort();
-      const t1 = await allocFreePort();
-      const legacyPath1 = getLegacyDaemonSocketPath(uid, p1, legacyBase);
-      const legacy022 = await startLegacy022DaemonStub({
-        proxyPort: p1,
-        socketPath: legacyPath1,
-        initialVersion: "0.2.2",
-      });
-      try {
-        const newSockPath = getDaemonSocketPath(uid, p1);
-        const bootRes = await ensureRemoteDaemon({
-          remoteProxyPort: p1,
-          tunnelPort: t1,
-          extensionVersion: "0.2.4",
-          legacyBaseDir: legacyBase,
-        });
-        assert.equal(bootRes.coldStart, true, "0.2.4 must cold-bind cleanly after 0.2.2 handover");
-        assert.equal(bootRes.socketPath, newSockPath);
-        assert.equal(legacy022.isStopped(), true, "0.2.2 daemon must have stepped aside cleanly");
-
-        const cleanClient = await connectUds(bootRes.socketPath);
-        sendNdjson(cleanClient.socket, {
-          type: "HELLO",
-          windowId: "cleanup-win",
-          pid: process.pid,
-          extensionVersion: "0.2.4",
-          protocolVersion: PROTOCOL_VERSION,
-        });
-        await cleanClient.waitFor((m) => m.type === "WELCOME");
-        sendNdjson(cleanClient.socket, { type: "SHUTDOWN", reason: "test-done" });
-        cleanClient.socket.end();
-        await waitUntil(async () => !(await isPortOpen(p1)));
-      } finally {
-        await legacy022.stop();
-      }
-
-      // 1b. Historical v0.2.2 daemon that NEVER received a first HELLO (initialVersion: null) ->
-      // adopts incoming "0.2.4" without exiting, so ensureRemoteDaemon fails with LegacyDaemonConflictError!
-      const p2 = await allocFreePort();
-      const t2 = await allocFreePort();
-      const legacyPath2 = getLegacyDaemonSocketPath(uid, p2, legacyBase);
-      const uninitLegacy022 = await startLegacy022DaemonStub({
-        proxyPort: p2,
-        socketPath: legacyPath2,
-        initialVersion: null,
-      });
-      try {
-        await assert.rejects(
-          () =>
-            ensureRemoteDaemon({
-              remoteProxyPort: p2,
-              tunnelPort: t2,
-              extensionVersion: "0.2.4",
-              legacyBaseDir: legacyBase,
-              handoverTimeoutMs: 600,
-            }),
-          (err: unknown) => err instanceof LegacyDaemonConflictError,
-        );
-        assert.equal(uninitLegacy022.isStopped(), false, "Never-HELLO'd 0.2.2 stub must remain running");
-      } finally {
-        await uninitLegacy022.stop();
-      }
-
-      // 1c. Symlink at legacy path -> MUST be ignored / NOT nudged!
-      const p3 = await allocFreePort();
-      const t3 = await allocFreePort();
-      const decoyTarget = join(legacyBase, "decoy.sock");
-      let decoyConnections = 0;
-      const decoySrv = net.createServer((s) => {
-        decoyConnections += 1;
-        s.destroy();
-      });
-      await new Promise<void>((r) => decoySrv.listen(decoyTarget, r));
-      const symLegacyPath = getLegacyDaemonSocketPath(uid, p3, legacyBase);
-      symlinkSync(decoyTarget, symLegacyPath);
-      const holder3 = net.createServer();
-      await new Promise<void>((r) => holder3.listen(p3, "127.0.0.1", r));
-      try {
-        await assert.rejects(
-          () =>
-            ensureRemoteDaemon({
-              remoteProxyPort: p3,
-              tunnelPort: t3,
-              extensionVersion: "0.2.4",
-              legacyBaseDir: legacyBase,
-              handoverTimeoutMs: 350,
-            }),
-          (err: unknown) => err instanceof Error && !(err instanceof LegacyDaemonConflictError),
-        );
-        assert.equal(decoyConnections, 0, "Symlink at legacy path MUST NEVER be nudged or connected");
-      } finally {
-        await new Promise<void>((r) => decoySrv.close(() => r()));
-        await new Promise<void>((r) => holder3.close(() => r()));
-      }
-
-      // 1d. Regression (b): Dual windows A & B race while legacy socket exits in ~90ms AND winning worker takes ~350ms to listen
-      const p4 = await allocFreePort();
-      const t4 = await allocFreePort();
-      const legacyPath4 = getLegacyDaemonSocketPath(uid, p4, legacyBase);
-      const slowWorkerPath = join(legacyBase, "slow-takeover-worker.cjs");
-      writeFileSync(
-        slowWorkerPath,
-        `
-        const fs = require("node:fs");
-        const net = require("node:net");
-        let udsSrv = null;
-        let tcpSrv = null;
-        process.on("message", (msg, handle) => {
-          if (msg && msg.type === "TAKEOVER_SERVER") {
-            tcpSrv = handle;
-            setTimeout(() => {
-              try { fs.unlinkSync(msg.socketPath); } catch {}
-              udsSrv = net.createServer((s) => s.on("data", () => {}));
-              udsSrv.listen(msg.socketPath, () => {
-                process.send({ type: "TAKEOVER_ACK", pid: process.pid });
-                setTimeout(() => {
-                  try { udsSrv.close(); } catch {}
-                  try { tcpSrv.close(); } catch {}
-                  process.exit(0);
-                }, 400);
-              });
-            }, 350);
-          } else if (msg && msg.type === "TAKEOVER_COMPLETE") {
-            // handled after ACK timer
-          }
-        });
-        process.send({ type: "WORKER_READY_FOR_TAKEOVER" });
-        `,
-      );
-      const legTcp4 = net.createServer();
-      await new Promise<void>((r) => legTcp4.listen(p4, "127.0.0.1", r));
-      let exiting = false;
-      const legUds4 = net.createServer((s) => {
-        s.on("data", () => {
-          if (exiting) return;
-          exiting = true;
-          setTimeout(() => {
-            legUds4.close();
-            legTcp4.close();
-          }, 90);
-        });
-      });
-      await new Promise<void>((r) => legUds4.listen(legacyPath4, r));
-
-      const raceOpts = {
-        remoteProxyPort: p4,
-        tunnelPort: t4,
-        extensionVersion: "0.2.4",
-        legacyBaseDir: legacyBase,
-        workerScriptPath: slowWorkerPath,
-        handoverTimeoutMs: 3_000,
-      };
-      const [resA, resB] = await Promise.all([
-        ensureRemoteDaemon(raceOpts),
-        ensureRemoteDaemon(raceOpts),
-      ]);
-      const coldStarts = [resA.coldStart, resB.coldStart].filter(Boolean).length;
-      const warmJoins = [resA.coldStart, resB.coldStart].filter((c) => !c).length;
-      assert.equal(coldStarts, 1, "Exactly one window must win coldStart");
-      assert.equal(warmJoins, 1, "Sibling window must wait and succeed warm with zero LegacyDaemonConflictError");
-      await waitUntil(async () => !(await isPortOpen(p4)), 2_000);
-
-      // 1e. M5: Fresh daemon started with extensionVersion: "0.2.4" (zero prior HELLO) steps aside for "0.2.5"
-      const m5Sock = join(legacyBase, "m5-ver.sock");
+      const m5Sock = join(dir, "m5-ver.sock");
       const m5Daemon = new RemoteProxyDaemon({
         remoteProxyPort: 0,
         tunnelPort: 0,
@@ -365,7 +100,7 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
       await shutdownP;
       upClient.socket.destroy();
     } finally {
-      rmSync(legacyBase, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -43,7 +43,7 @@ This document captures the frozen architectural constraints, module boundaries, 
   - Local extension entry, single bottom-left status bar item (`Agy Tether:`), local panel, and `src/worker/{local-tunnel-worker,upstream}.ts` (`node:http` CONNECT + bundled `socks`).
 - `packages/remote` (`antigravity-tether-remote`, `extensionKind: ["workspace"]`):
   - `src/extension.ts` — remote controller, UDS client, Machine settings ownership & convergence
-  - `src/early-bind.ts` — 0-await early bind, `SCM_RIGHTS` handover, and single-deadline legacy `<= 0.2.2` one-way nudge
+  - `src/early-bind.ts` — 0-await early bind and `SCM_RIGHTS` FD handover
   - `src/panel.ts` — Control Panel webview
   - `src/worker/{remote-proxy-worker,http-proxy,proc-classifier,logger}.ts` — detached daemon, `node:http` proxy bridge, `/proc` classifier (with symlink `realpath` + `cmdline` fallback), and `0600` rotating async logger
 - `scripts/`: `build.mjs` (`esbuild` CJS bundler + `__ANTIGRAVITY_TETHER_VERSION__` define), `package-vsix.mjs` (dual VSIX build + L4 ZIP/byte-exact/icon/notices verifier), `third-party-notices.mjs`.

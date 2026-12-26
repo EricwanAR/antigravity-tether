@@ -1,5 +1,4 @@
 import { fork, type ChildProcess } from "node:child_process";
-import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {
@@ -9,13 +8,9 @@ import {
   DEFAULT_TUNNEL_PORT,
   ensurePrivateRuntimeDir,
   getDaemonSocketPath,
-  getLegacyDaemonSocketPath,
-  PROTOCOL_VERSION,
   validateSecureSocketPath,
   type RemoteRuntimeConfig,
 } from "@antigravity-tether/shared";
-
-declare const __ANTIGRAVITY_TETHER_VERSION__: string | undefined;
 
 export interface TakeoverServerIpcMessage {
   type: "TAKEOVER_SERVER";
@@ -58,29 +53,12 @@ export type WorkerToParentTakeoverMessage =
 
 export const DEFAULT_MAX_EARLY_SOCKETS = 128;
 
-export class LegacyDaemonConflictError extends Error {
-  readonly legacySocketPath: string;
-  readonly remoteProxyPort: number;
-
-  constructor(legacySocketPath: string, remoteProxyPort: number) {
-    super(
-      `Port 127.0.0.1:${remoteProxyPort} is still held by a legacy pre-0.2.3 daemon (${legacySocketPath}). Stop the legacy daemon or remove the stale socket and reload the window.`,
-    );
-    this.name = "LegacyDaemonConflictError";
-    this.legacySocketPath = legacySocketPath;
-    this.remoteProxyPort = remoteProxyPort;
-  }
-}
-
 export interface EnsureRemoteDaemonOptions {
   remoteProxyPort?: number;
   tunnelPort?: number;
   bindHost?: string;
   socketPath?: string;
   workerScriptPath?: string;
-  extensionVersion?: string;
-  /** Override base directory for legacy pre-0.2.3 socket detection (default `"/tmp"`). */
-  legacyBaseDir?: string;
   probeTimeoutMs?: number;
   handoverTimeoutMs?: number;
   maxEarlySockets?: number;
@@ -201,71 +179,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isOwnedLegacySocket(legacyPath: string, uid: number): boolean {
-  try {
-    const stat = fs.lstatSync(legacyPath);
-    return (
-      stat.isSocket() &&
-      !stat.isSymbolicLink() &&
-      (process.platform === "win32" || stat.uid === uid)
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * H1 (Option 1B): One-time fire-and-forget one-way `HELLO` nudge to a same-UID legacy pre-0.2.3
- * daemon socket so its existing semver upgrade-step-aside logic shuts it down cleanly.
- * Sends NO token, NO config, and NEVER reads or trusts any response bytes.
- */
-function sendOneWayLegacyUpgradeNudge(
-  legacyPath: string,
-  extensionVersion: string,
-  timeoutMs = 150,
-): Promise<void> {
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (!sock.destroyed) {
-        sock.destroy();
-      }
-      resolve();
-    };
-
-    const sock = net.createConnection(legacyPath);
-    const timer = setTimeout(finish, Math.max(1, timeoutMs));
-    timer.unref?.();
-
-    sock.once("connect", () => {
-      const payload = JSON.stringify({
-        type: "HELLO",
-        windowId: "upgrade-nudge",
-        pid: process.pid,
-        ppid: process.ppid,
-        execPath: process.execPath,
-        extensionVersion,
-        protocolVersion: PROTOCOL_VERSION,
-      });
-      sock.end(`${payload}\n`);
-    });
-    sock.once("close", finish);
-    sock.once("error", finish);
-  });
-}
-
-function resolveExtensionVersion(explicit?: string): string {
-  if (explicit) {
-    return explicit;
-  }
-  return typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
-    ? __ANTIGRAVITY_TETHER_VERSION__
-    : "0.2.4";
-}
-
 /**
  * Synchronous 0-`await` cold bind + `SCM_RIGHTS` FD handover to detached worker process.
  * MUST be invoked synchronously before any `await` on cold start so the OS TCP listening
@@ -278,15 +191,13 @@ function startEarlyBindAndFork(
   bindHost: string,
   initialSocketPath: string,
   explicitSocketPath: boolean,
-  deadlineMs = Date.now() + (options.handoverTimeoutMs ?? 5_000),
-  legacyNudgeAttempted = false,
 ): Promise<EnsureRemoteDaemonResult> {
   const probeTimeoutMs = options.probeTimeoutMs ?? 150;
   const handoverTimeoutMs = options.handoverTimeoutMs ?? 5_000;
+  const deadlineMs = Date.now() + handoverTimeoutMs;
   const remainingMs = (): number => Math.max(0, deadlineMs - Date.now());
   const maxEarlySockets = Math.max(1, options.maxEarlySockets ?? DEFAULT_MAX_EARLY_SOCKETS);
   const workerScriptPath = options.workerScriptPath ?? resolveDefaultWorkerScriptPath();
-  const extVersion = resolveExtensionVersion(options.extensionVersion);
 
   // SYNCHRONOUS early bind (0-await): create paused server and call .listen() immediately!
   const earlySockets: Array<{
@@ -387,73 +298,17 @@ function startEarlyBindAndFork(
         fail(err);
         return;
       }
-      // Unified EADDRINUSE recovery strictly bounded by deadlineMs
+      // Concurrent cold-start race with another window: wait up to deadlineMs for its daemon socket
       cleanupSocketsAndServer();
       clearTimeout(handoverTimer);
-      const uid = getEffectiveUid();
-      const allowLegacyCheck = !explicitSocketPath || options.legacyBaseDir !== undefined;
-      const legacyPath = allowLegacyCheck
-        ? getLegacyDaemonSocketPath(uid, remoteProxyPort, options.legacyBaseDir)
-        : null;
-      const succeedWarm = (): void =>
-        succeed({ coldStart: false, socketPath: initialSocketPath, earlySocketsTransferred: 0 });
-      const probeNow = (): Promise<boolean> =>
-        probeDaemonSocket(initialSocketPath, Math.min(probeTimeoutMs, Math.max(1, remainingMs())));
-
-      void (async () => {
-        try {
-          if (await probeNow()) {
-            succeedWarm();
-            return;
-          }
-
-          if (!legacyNudgeAttempted && legacyPath !== null && isOwnedLegacySocket(legacyPath, uid)) {
-            await sendOneWayLegacyUpgradeNudge(
-              legacyPath,
-              extVersion,
-              Math.min(150, Math.max(1, remainingMs())),
-            );
-            const legacyPollDeadline = Math.min(
-              deadlineMs,
-              Date.now() + Math.min(1_000, Math.max(100, Math.floor(remainingMs() / 2))),
-            );
-            while (Date.now() < legacyPollDeadline) {
-              if (await probeNow()) {
-                succeedWarm();
-                return;
-              }
-              if (!isOwnedLegacySocket(legacyPath, uid)) {
-                break;
-              }
-              const stepMs = Math.min(40, legacyPollDeadline - Date.now());
-              if (stepMs > 0) {
-                await new Promise<void>((r) => setTimeout(r, stepMs));
-              }
-            }
-            if (remainingMs() > 0) {
-              succeed(
-                await startEarlyBindAndFork(
-                  options,
-                  remoteProxyPort,
-                  tunnelPort,
-                  bindHost,
-                  initialSocketPath,
-                  explicitSocketPath,
-                  deadlineMs,
-                  true,
-                ),
-              );
-              return;
-            }
-          }
-
-          if (remainingMs() > 0 && (await waitForDaemonSocket(initialSocketPath, remainingMs(), probeTimeoutMs))) {
-            succeedWarm();
-            return;
-          }
-
-          if (legacyPath !== null && isOwnedLegacySocket(legacyPath, uid)) {
-            fail(new LegacyDaemonConflictError(legacyPath, remoteProxyPort));
+      void waitForDaemonSocket(initialSocketPath, remainingMs(), probeTimeoutMs).then(
+        (alive) => {
+          if (alive) {
+            succeed({
+              coldStart: false,
+              socketPath: initialSocketPath,
+              earlySocketsTransferred: 0,
+            });
             return;
           }
           fail(
@@ -461,10 +316,11 @@ function startEarlyBindAndFork(
               `Port ${bindHost}:${remoteProxyPort} is already in use and daemon socket ${initialSocketPath} did not become reachable`,
             ),
           );
-        } catch (recoveryErr) {
+        },
+        (recoveryErr) => {
           fail(recoveryErr instanceof Error ? recoveryErr : new Error(String(recoveryErr)));
-        }
-      })();
+        },
+      );
     });
 
     server.once("listening", () => {

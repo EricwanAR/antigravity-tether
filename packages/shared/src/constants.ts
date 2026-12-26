@@ -162,14 +162,6 @@ export function getDaemonSocketPath(uid: number, proxyPort: number, baseDir = "/
 }
 
 /**
- * Computes the legacy (pre-0.2.3) Unix domain socket path directly under `baseDir`,
- * used strictly for one-time safe upgrade handover into the private `0700` runtime directory.
- */
-export function getLegacyDaemonSocketPath(uid: number, proxyPort: number, baseDir = "/tmp"): string {
-  return join(baseDir, `antigravity-tether-${uid}-${proxyPort}.sock`);
-}
-
-/**
  * Computes the log file path for the remote tether daemon inside its private runtime directory.
  */
 export function getDaemonLogPath(uid: number, proxyPort: number, baseDir = "/tmp"): string {

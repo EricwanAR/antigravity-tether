@@ -644,11 +644,16 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
           "antigravityTether.autoConfigureHttpProxy": true,
           "http.proxy": `http://127.0.0.1:${p1}`,
           "remote.portsAttributes": {
-            [String(t1)]: { label: "Antigravity Tether Tunnel", onAutoForward: "silent" },
+            [String(t1)]: {
+              label: "Antigravity Tether Tunnel",
+              protocol: "https",
+              requireLocalPort: true,
+              onAutoForward: "silent",
+            },
           },
         },
         {
-          version: "0.2.2",
+          version: "0.2.4",
           initialState: [
             [
               "antigravityTether.savedMachineSettings.v2",
@@ -660,6 +665,11 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
                     existed: true,
                     original: { label: "custom", protocol: "https", requireLocalPort: true, onAutoForward: "notify" },
                     lastWrittenLabel: "Antigravity Tether Tunnel",
+                    originalHadLabel: true,
+                    originalLabel: "custom",
+                    originalHadOnAutoForward: true,
+                    originalOnAutoForward: "notify",
+                    lastWrittenOnAutoForward: "silent",
                   },
                 },
               },

@@ -142,7 +142,6 @@ function waitForEvent(emitter: NodeJS.EventEmitter, event: string, timeoutMs = 5
       cleanup();
       reject(new Error(`Timed out waiting for event "${event}" after ${timeoutMs}ms`));
     }, timeoutMs);
-    timer.unref?.();
 
     const onEvent = (...args: unknown[]): void => {
       cleanup();

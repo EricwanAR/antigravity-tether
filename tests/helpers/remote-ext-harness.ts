@@ -247,6 +247,9 @@ export function createRemoteExtensionHarness(
   const hooks = options?.hooks ?? {};
   let panelBridge: HarnessPanelBridge | null = null;
   let extInstance: LoadedExtension | null = null;
+  // Keep Node 22's event loop alive for the lifetime of the harness (modeling VS Code's
+  // Extension Host) when production timers/daemons are intentionally `.unref()`'d during restart.
+  const keepAliveTimer = setInterval(() => {}, 60_000);
 
   const mockVscode: Record<string, unknown> = {
     env: {
@@ -409,6 +412,7 @@ export function createRemoteExtensionHarness(
       extInstance = null;
     },
     cleanup: () => {
+      clearInterval(keepAliveTimer);
       try {
         extInstance?.deactivate();
       } catch {

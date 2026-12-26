@@ -3,12 +3,12 @@ import net from "node:net";
 import { Transform } from "node:stream";
 import type { TransformCallback } from "node:stream";
 import { SocksClient } from "socks";
+import { MAX_HTTP_HEADER_BYTES } from "@antigravity-tether/shared";
 import type { LocalProbeResult, LocalProxyConfig, OpenTarget } from "@antigravity-tether/shared";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 const MAX_HTTP_CONNECT_HEADER_BYTES = 16 * 1024;
-const MAX_HTTP_REQUEST_HEADER_BYTES = 64 * 1024;
 const HEADER_TERMINATOR = Buffer.from("\r\n\r\n", "ascii");
 
 const LOCAL_PROXY_UNREACHABLE_CODES = new Set([
@@ -236,14 +236,14 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
       if (idxInSearch === -1) {
         chunks.push(buf);
         totalBuffered += buf.length;
-        if (totalBuffered > MAX_HTTP_REQUEST_HEADER_BYTES) {
+        if (totalBuffered > MAX_HTTP_HEADER_BYTES) {
           chunks.length = 0;
           totalBuffered = 0;
           prevTail = Buffer.alloc(0);
           callback(
             new UpstreamConnectError(
               "HTTP_PROXY_HEADER_TOO_LARGE",
-              `HTTP request headers exceeded ${MAX_HTTP_REQUEST_HEADER_BYTES} bytes`,
+              `HTTP request headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
               false,
             ),
           );
@@ -256,14 +256,14 @@ export function createHttpAbsoluteToOriginTransform(): Transform {
 
       const headerEndIdx = totalBuffered - prevTail.length + idxInSearch;
       const headerTotalBytes = headerEndIdx + HEADER_TERMINATOR.length;
-      if (headerTotalBytes > MAX_HTTP_REQUEST_HEADER_BYTES) {
+      if (headerTotalBytes > MAX_HTTP_HEADER_BYTES) {
         chunks.length = 0;
         totalBuffered = 0;
         prevTail = Buffer.alloc(0);
         callback(
           new UpstreamConnectError(
             "HTTP_PROXY_HEADER_TOO_LARGE",
-            `HTTP request headers exceeded ${MAX_HTTP_REQUEST_HEADER_BYTES} bytes`,
+            `HTTP request headers exceeded ${MAX_HTTP_HEADER_BYTES} bytes`,
             false,
           ),
         );

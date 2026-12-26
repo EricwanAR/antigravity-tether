@@ -63,8 +63,12 @@ export interface LoadedExtension {
 
 const DEFAULT_EXT_BUNDLE_PATH = resolve("packages/remote/dist/extension.js");
 
-let activeMockVscode: Record<string, unknown> | null = null;
-let activePanelHook: ((bridge: HarnessPanelBridge) => void) | null = null;
+interface LoaderBinding {
+  mockVscode: Record<string, unknown>;
+  onPanelBridge: (bridge: HarnessPanelBridge) => void;
+}
+
+let currentLoadBinding: LoaderBinding | null = null;
 let loaderPatched = false;
 
 function ensureLoaderPatched(): void {
@@ -76,33 +80,63 @@ function ensureLoaderPatched(): void {
   };
   const origLoad = mod._load;
   mod._load = function (request: string, parent: unknown, isMain: boolean): unknown {
-    if (request === "vscode" && activeMockVscode !== null) {
-      return activeMockVscode;
-    }
-    if (request === "./panel.js" && activePanelHook !== null) {
-      const hook = activePanelHook;
-      return {
-        createTetherPanel: (bridge: HarnessPanelBridge) => {
-          hook(bridge);
-          return {
-            reveal() {},
-            postState() {},
-            dispose() {},
-          };
-        },
-      };
+    const binding = currentLoadBinding;
+    if (binding !== null) {
+      if (request === "vscode") {
+        return binding.mockVscode;
+      }
+      if (request === "node:module" || request === "module") {
+        const realMod = origLoad.call(this, request, parent, isMain) as typeof Module;
+        const onPanelBridge = binding.onPanelBridge;
+        return new Proxy(realMod, {
+          get(target, prop, receiver) {
+            if (prop === "createRequire") {
+              return (filename: string | URL) => {
+                const innerReq = target.createRequire(filename);
+                const wrappedReq = ((id: string) => {
+                  if (id === "./panel.js") {
+                    return {
+                      createTetherPanel: (bridge: HarnessPanelBridge) => {
+                        onPanelBridge(bridge);
+                        return {
+                          reveal() {},
+                          postState() {},
+                          dispose() {},
+                        };
+                      },
+                    };
+                  }
+                  return innerReq(id);
+                }) as NodeJS.Require;
+                Object.assign(wrappedReq, innerReq);
+                return wrappedReq;
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      }
     }
     return origLoad.call(this, request, parent, isMain);
   };
   loaderPatched = true;
 }
 
-export function loadFreshRemoteExtension(bundlePath = DEFAULT_EXT_BUNDLE_PATH): LoadedExtension {
+export function loadFreshRemoteExtension(
+  bundlePath = DEFAULT_EXT_BUNDLE_PATH,
+  binding?: LoaderBinding,
+): LoadedExtension {
   ensureLoaderPatched();
   const req = Module.createRequire(import.meta.url);
   const resolved = req.resolve(bundlePath);
   delete req.cache[resolved];
-  return req(resolved) as LoadedExtension;
+  const prev = currentLoadBinding;
+  currentLoadBinding = binding ?? null;
+  try {
+    return req(resolved) as LoadedExtension;
+  } finally {
+    currentLoadBinding = prev;
+  }
 }
 
 export function makeConnectedLocalStatus(): LocalWorkerStatus {
@@ -317,15 +351,15 @@ export function createRemoteExtensionHarness(
     },
     getPanelBridge: () => panelBridge,
     activate: () => {
-      activeMockVscode = mockVscode;
-      activePanelHook = (b) => {
-        panelBridge = b;
-      };
-      extInstance = loadFreshRemoteExtension(options?.bundlePath);
+      extInstance = loadFreshRemoteExtension(options?.bundlePath, {
+        mockVscode,
+        onPanelBridge: (b) => {
+          panelBridge = b;
+        },
+      });
       extInstance.activate(ctx);
     },
     deactivate: () => {
-      activeMockVscode = mockVscode;
       extInstance?.deactivate();
       extInstance = null;
     },

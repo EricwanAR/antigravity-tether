@@ -10,11 +10,14 @@ import {
 } from "../packages/remote/src/early-bind.ts";
 import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-worker.ts";
 import {
+  compareSemver,
+  DEFAULT_NO_PROXY,
   getDaemonSocketPath,
   getLegacyDaemonSocketPath,
   mergeNoProxyEntries,
   MuxSession,
   NdjsonFramer,
+  parseSemver,
   PROTOCOL_VERSION,
   sendNdjson,
   tokenFromHex,
@@ -75,81 +78,151 @@ function connectUds(socketPath: string): Promise<{
   });
 }
 
+/**
+ * Faithfully reproduces the historical v0.2.2 (`d2ba0ab`) legacy daemon UDS + TCP lifecycle:
+ * - Starts with `daemonExtensionVersion = initialVersion` (which is `null` if never HELLO'd).
+ * - When `daemonExtensionVersion === null`, a newer incoming HELLO adopts that version instead of exiting.
+ * - When `daemonExtensionVersion !== null` and incoming semver is newer, sends `SHUTTING_DOWN`,
+ *   ends the client socket, and after `shutdownDelayMs` closes TCP + unlinks the flat legacy UDS.
+ */
+async function startLegacy022DaemonStub(options: {
+  proxyPort: number;
+  socketPath: string;
+  initialVersion: string | null;
+  shutdownDelayMs?: number;
+}): Promise<{ isStopped: () => boolean; stop: () => Promise<void> }> {
+  let daemonVersion = options.initialVersion;
+  let stopping = false;
+  const openSockets = new Set<net.Socket>();
+
+  const tcpSrv = net.createServer((s) => s.destroy());
+  await new Promise<void>((res, rej) => {
+    tcpSrv.once("error", rej);
+    tcpSrv.listen(options.proxyPort, "127.0.0.1", () => res());
+  });
+
+  const closeAll = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    if (options.shutdownDelayMs && options.shutdownDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, options.shutdownDelayMs));
+    }
+    for (const s of openSockets) {
+      s.destroy();
+    }
+    openSockets.clear();
+    await Promise.all([
+      new Promise<void>((r) => tcpSrv.close(() => r())),
+      new Promise<void>((r) => udsSrv.close(() => r())),
+    ]);
+    try {
+      rmSync(options.socketPath, { force: true });
+    } catch {
+      // Ignore already unlinked
+    }
+  };
+
+  const udsSrv = net.createServer((sock) => {
+    openSockets.add(sock);
+    sock.once("close", () => openSockets.delete(sock));
+    const framer = new NdjsonFramer({
+      onMessage: (raw) => {
+        const msg = raw as { type?: string; extensionVersion?: string };
+        if (msg?.type !== "HELLO") return;
+        if (msg.extensionVersion) {
+          if (daemonVersion === null) {
+            // Historical v0.2.2 behavior: first HELLO sets version and does NOT step aside!
+            daemonVersion = msg.extensionVersion;
+          } else {
+            const cur = parseSemver(daemonVersion);
+            const inc = parseSemver(msg.extensionVersion);
+            if (cur && inc && compareSemver(inc, cur) > 0) {
+              sendNdjson(sock, { type: "SHUTTING_DOWN", reason: "extension-upgrade" });
+              sock.end();
+              void closeAll();
+              return;
+            }
+          }
+        }
+        sendNdjson(sock, {
+          type: "WELCOME",
+          daemonPid: process.pid,
+          protocolVersion: PROTOCOL_VERSION,
+          role: "leader",
+          tokenHex: "",
+          tunnelPort: options.proxyPort + 1,
+          proxyPort: options.proxyPort,
+          status: {},
+        });
+      },
+    });
+    sock.on("data", (c: Buffer) => framer.push(c));
+    sock.on("error", () => {});
+  });
+  await new Promise<void>((res, rej) => {
+    udsSrv.once("error", rej);
+    udsSrv.listen(options.socketPath, () => res());
+  });
+
+  return {
+    isStopped: () => stopping,
+    stop: closeAll,
+  };
+}
+
 describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Option 1B & M5)", () => {
-  it("hands over a 0.2.2 daemon into the 0700 private dir, rejects stubborn legacy sockets, and ignores symlinks", async () => {
+  it("hands over a real 0.2.2-semantics daemon into the 0700 private dir, rejects uninitialized 0.2.2 sockets, and ignores symlinks", async () => {
     const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
     const legacyBase = mkdtempSync(join(tmpdir(), "at-v024-leg-"));
 
     try {
-      // 1a. Real compliant 0.2.2 daemon (0 windows, 15m idle timeout) steps aside for 0.2.4 one-way nudge
+      // 1a. Historical v0.2.2 daemon (previously HELLO'd at 0.2.2, 0 active windows) steps aside for 0.2.4 nudge
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
       const legacyPath1 = getLegacyDaemonSocketPath(uid, p1, legacyBase);
-      const legacyDaemon = new RemoteProxyDaemon({
-        remoteProxyPort: p1,
-        tunnelPort: t1,
+      const legacy022 = await startLegacy022DaemonStub({
+        proxyPort: p1,
         socketPath: legacyPath1,
-        idleTimeoutMs: 15 * 60_000,
-        pingIntervalMs: 0,
+        initialVersion: "0.2.2",
       });
-      await legacyDaemon.start();
-      const initClient = await connectUds(legacyPath1);
-      sendNdjson(initClient.socket, {
-        type: "HELLO",
-        windowId: "legacy-win",
-        pid: process.pid,
-        extensionVersion: "0.2.2",
-        protocolVersion: PROTOCOL_VERSION,
-      });
-      await initClient.waitFor((m) => m.type === "WELCOME");
-      initClient.socket.destroy();
-      assert.equal(await waitUntil(() => legacyDaemon.getStatusSnapshot().connectedWindows === 0), true);
-      assert.equal(legacyDaemon.isStopped, false);
+      try {
+        const newSockPath = getDaemonSocketPath(uid, p1);
+        const bootRes = await ensureRemoteDaemon({
+          remoteProxyPort: p1,
+          tunnelPort: t1,
+          extensionVersion: "0.2.4",
+          legacyBaseDir: legacyBase,
+        });
+        assert.equal(bootRes.coldStart, true, "0.2.4 must cold-bind cleanly after 0.2.2 handover");
+        assert.equal(bootRes.socketPath, newSockPath);
+        assert.equal(legacy022.isStopped(), true, "0.2.2 daemon must have stepped aside cleanly");
 
-      const newSockPath = getDaemonSocketPath(uid, p1);
-      const bootRes = await ensureRemoteDaemon({
-        remoteProxyPort: p1,
-        tunnelPort: t1,
-        extensionVersion: "0.2.4",
-        legacyBaseDir: legacyBase,
-      });
-      assert.equal(bootRes.coldStart, true, "0.2.4 must cold-bind cleanly after legacy handover");
-      assert.equal(bootRes.socketPath, newSockPath);
-      assert.equal(legacyDaemon.isStopped, true, "0.2.2 daemon must have stepped aside cleanly");
+        const cleanClient = await connectUds(bootRes.socketPath);
+        sendNdjson(cleanClient.socket, {
+          type: "HELLO",
+          windowId: "cleanup-win",
+          pid: process.pid,
+          extensionVersion: "0.2.4",
+          protocolVersion: PROTOCOL_VERSION,
+        });
+        await cleanClient.waitFor((m) => m.type === "WELCOME");
+        sendNdjson(cleanClient.socket, { type: "SHUTDOWN", reason: "test-done" });
+        cleanClient.socket.end();
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        await legacy022.stop();
+      }
 
-      const cleanClient = await connectUds(bootRes.socketPath);
-      sendNdjson(cleanClient.socket, {
-        type: "HELLO",
-        windowId: "cleanup-win",
-        pid: process.pid,
-        extensionVersion: "0.2.4",
-        protocolVersion: PROTOCOL_VERSION,
-      });
-      await cleanClient.waitFor((m) => m.type === "WELCOME");
-      sendNdjson(cleanClient.socket, { type: "SHUTDOWN", reason: "test-done" });
-      cleanClient.socket.end();
-      await waitUntil(async () => !(await isPortOpen(p1)));
-
-      // 1b. Stubborn / never-HELLO'd legacy daemon (0.2.2 semantics: ignores nudge when version is null) -> LegacyDaemonConflictError
+      // 1b. Historical v0.2.2 daemon that NEVER received a first HELLO (initialVersion: null) ->
+      // adopts incoming "0.2.4" without exiting, so ensureRemoteDaemon fails with LegacyDaemonConflictError!
       const p2 = await allocFreePort();
       const t2 = await allocFreePort();
       const legacyPath2 = getLegacyDaemonSocketPath(uid, p2, legacyBase);
-      const uninitLegacy = new RemoteProxyDaemon({
-        remoteProxyPort: p2,
-        tunnelPort: t2,
+      const uninitLegacy022 = await startLegacy022DaemonStub({
+        proxyPort: p2,
         socketPath: legacyPath2,
-        idleTimeoutMs: 60_000,
-        pingIntervalMs: 0,
+        initialVersion: null,
       });
-      await uninitLegacy.start();
-      const stubbornHolder = net.createServer();
-      // Replace with raw stubborn holder so nudge truly receives no step-aside
-      await uninitLegacy.shutdown("swap-stubborn");
-      await new Promise<void>((r) => stubbornHolder.listen(p2, "127.0.0.1", r));
-      const stubbornUds = net.createServer((s) => {
-        s.on("data", () => {});
-      });
-      await new Promise<void>((r) => stubbornUds.listen(legacyPath2, r));
       try {
         await assert.rejects(
           () =>
@@ -162,9 +235,9 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
             }),
           (err: unknown) => err instanceof LegacyDaemonConflictError,
         );
+        assert.equal(uninitLegacy022.isStopped(), false, "Never-HELLO'd 0.2.2 stub must remain running");
       } finally {
-        await new Promise<void>((r) => stubbornUds.close(() => r()));
-        await new Promise<void>((r) => stubbornHolder.close(() => r()));
+        await uninitLegacy022.stop();
       }
 
       // 1c. Symlink at legacy path -> MUST be ignored / NOT nudged!
@@ -566,6 +639,133 @@ describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3) & self-re
         envA.cleanup();
       }
     }
+
+    // H1 + L1: Previously-connected Window A loses daemon -> Window B starts P/T2 -> A reconnects & hits conflict
+    // -> A recovers via Panel (opened AFTER envB.activate(), testing L1!) AND via IDE Settings!
+    for (const recoveryPath of ["panel", "settings"] as const) {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const t2 = await allocFreePort();
+      const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+      const managedSock = getDaemonSocketPath(uid, p1);
+      const envA = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": t1,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      const envB = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": t2,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      try {
+        // 1. Window A connects cleanly to P/T1 (establishes historical activeDaemonProxyPort/TunnelPort)
+        envA.activate();
+        assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1), true);
+
+        // 2. Shut down the P/T1 daemon cleanly (non-user-disabled) so Window A drops & schedules 1s reconnect
+        const stopper = await connectUds(managedSock);
+        sendNdjson(stopper.socket, { type: "SHUTDOWN", reason: "replace-daemon" });
+        stopper.socket.end();
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+
+        // 3. Window B starts a replacement daemon on P/T2 BEFORE Window A's reconnect finishes
+        envB.activate();
+        assert.equal(await waitUntil(() => envB.connectTunnelCalls.length >= 1), true);
+
+        // 4. Wait until Window A's 1s auto-reconnect fires, hits port conflict on P/T2, and detaches
+        await new Promise((r) => setTimeout(r, 1_300));
+
+        // 5. L1: Open Window A's panel AFTER Window B was activated — A must get its OWN panel bridge!
+        if (recoveryPath === "panel") {
+          envA.commands.get("antigravityTether.openPanel")?.();
+          const bridgeA = envA.getPanelBridge();
+          assert.ok(bridgeA, "L1: Window A opened AFTER envB.activate() must receive its own panel bridge");
+          assert.equal(envB.getPanelBridge(), null, "L1: Window B must NOT receive Window A's panel bridge");
+          await bridgeA.onSaveRemoteSettings({
+            remoteProxyPort: p1,
+            tunnelPort: t2,
+            remoteIdleTimeoutMinutes: 15,
+            bootQueueTimeoutMs: 12_000,
+            autoConfigureHttpProxy: false,
+          });
+        } else {
+          envA.globalCfg["antigravityTether.tunnelPort"] = t2;
+          envA.fireConfigChange();
+        }
+
+        // 6. Window A MUST connect as Standby to P/T2 (NOT roll back T2 -> T1)!
+        assert.equal(
+          await waitUntil(async () => {
+            const probe = await connectUds(managedSock);
+            sendNdjson(probe.socket, { type: "GET_STATUS", requestId: "chk-h1" });
+            const st = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "chk-h1");
+            probe.socket.destroy();
+            return st.type === "STATUS_UPDATE" && st.status.connectedWindows === 2;
+          }, 4_000),
+          true,
+          `H1 (${recoveryPath}): previously-connected Window A must recover after daemon replacement`,
+        );
+        assert.equal(envA.globalCfg["antigravityTether.tunnelPort"], t2);
+
+        envA.deactivate();
+        await (envB.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        envA.cleanup();
+        envB.cleanup();
+      }
+    }
+
+    // H1 (second half): Unattached window after initial conflict re-saves SAME port in Panel -> MUST retry attach!
+    {
+      const p1 = await allocFreePort();
+      const tA = await allocFreePort();
+      const tB = await allocFreePort();
+      const envA = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": tA,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      const envB = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": tB,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      try {
+        envA.activate();
+        assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1), true);
+        envB.activate();
+        assert.equal(
+          await waitUntil(() => envB.warnings.some((w) => /port conflict|端口冲突/i.test(w))),
+          true,
+        );
+
+        // Stop Window A & its daemon so P/tB is now free
+        await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+
+        // User re-saves the EXACT SAME port (p1/tB) in Window B's panel -> must retry attach & connect!
+        envB.commands.get("antigravityTether.openPanel")?.();
+        const bridgeB = envB.getPanelBridge();
+        assert.ok(bridgeB);
+        const res = await bridgeB.onSaveRemoteSettings({
+          remoteProxyPort: p1,
+          tunnelPort: tB,
+          remoteIdleTimeoutMinutes: 15,
+          bootQueueTimeoutMs: 12_000,
+          autoConfigureHttpProxy: false,
+        });
+        assert.equal(res.restarted, true, "Re-saving unchanged port while unattached must retry attach");
+        assert.equal(await waitUntil(() => envB.connectTunnelCalls.length >= 1), true);
+
+        await (envB.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        envB.cleanup();
+        envA.cleanup();
+      }
+    }
   });
 });
 
@@ -590,8 +790,8 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         {
           hooks: {
             onStateUpdate: (_k, v) => {
-              const rec = v as { noProxy?: { pendingAddedEntries?: string[] } } | undefined;
-              if (!injected && rec?.noProxy?.pendingAddedEntries && rec.noProxy.pendingAddedEntries.length > 0) {
+              const rec = v as { noProxy?: { pendingWrite?: { added?: string[] } } } | undefined;
+              if (!injected && rec?.noProxy?.pendingWrite?.added && rec.noProxy.pendingWrite.added.length > 0) {
                 injected = true;
                 env.globalCfg["http.noProxy"] = ["LOCALHOST", "corp.internal"];
               }
@@ -753,6 +953,239 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
         await waitUntil(async () => !(await isPortOpen(p1)));
       } finally {
+        env.cleanup();
+      }
+    }
+
+    // --- M1 (post-write interruption): http.noProxy succeeds, confirm globalState.update fails ->
+    //     fresh controller restarts, promotes pendingWrite -> cleanup removes all 8 Tether defaults! ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      let failConfirmAfterNoProxy = true;
+      const env1 = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+        },
+        {
+          hooks: {
+            onStateUpdate: (_k, v) => {
+              const rec = v as { noProxy?: { addedEntries?: string[]; pendingWrite?: unknown } } | undefined;
+              if (
+                failConfirmAfterNoProxy &&
+                rec?.noProxy &&
+                rec.noProxy.pendingWrite === undefined &&
+                Array.isArray(rec.noProxy.addedEntries) &&
+                rec.noProxy.addedEntries.length > 0
+              ) {
+                failConfirmAfterNoProxy = false;
+                throw new Error("sim-confirm-state-crash-after-noproxy");
+              }
+            },
+          },
+        },
+      );
+      try {
+        env1.activate();
+        assert.equal(await waitUntil(() => !failConfirmAfterNoProxy && Array.isArray(env1.globalCfg["http.noProxy"])), true);
+        const persistedCfg = { ...env1.globalCfg };
+        const persistedState = [...env1.globalStateMap.entries()];
+        env1.deactivate();
+
+        // Rebuild a brand-new controller instance with the interrupted state
+        const env2 = createRemoteExtensionHarness(persistedCfg, { initialState: persistedState });
+        try {
+          env2.activate();
+          assert.equal(
+            await waitUntil(() => {
+              const rec = env2.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as
+                | { noProxy?: { addedEntries?: string[]; pendingWrite?: unknown } }
+                | undefined;
+              return Boolean(
+                rec?.noProxy &&
+                  rec.noProxy.pendingWrite === undefined &&
+                  (rec.noProxy.addedEntries?.length ?? 0) === DEFAULT_NO_PROXY.length,
+              );
+            }),
+            true,
+            "M1: restarted controller must promote confirmed pendingWrite into addedEntries",
+          );
+          await (env2.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+          assert.equal(
+            env2.globalCfg["http.noProxy"],
+            undefined,
+            "M1: cleanup after post-write interruption must remove all Tether-written defaults",
+          );
+          await waitUntil(async () => !(await isPortOpen(p1)));
+        } finally {
+          env2.cleanup();
+        }
+      } finally {
+        env1.cleanup();
+      }
+    }
+
+    // --- M1 (pre-write interruption): only pendingWrite persisted (before http.noProxy ran),
+    //     user manually sets ["LOCALHOST", "corp.internal"] -> rebuilt controller cleanup preserves BOTH! ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const env = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": false,
+          "http.noProxy": ["LOCALHOST", "corp.internal"],
+        },
+        {
+          initialState: [
+            [
+              "antigravityTether.savedMachineSettings.v2",
+              {
+                proxy: { existed: false, original: undefined, lastWritten: `http://127.0.0.1:${p1}` },
+                noProxy: {
+                  existed: false,
+                  original: undefined,
+                  addedEntries: [],
+                  pendingWrite: {
+                    before: [],
+                    target: [...DEFAULT_NO_PROXY],
+                    added: [...DEFAULT_NO_PROXY],
+                  },
+                },
+                portAttributes: {},
+              },
+            ],
+          ],
+        },
+      );
+      try {
+        env.activate();
+        assert.equal(
+          await waitUntil(() => !env.globalStateMap.has("antigravityTether.savedMachineSettings.v2")),
+          true,
+          "M1: autoConfigureHttpProxy=false startup must reconcile & restore backup",
+        );
+        assert.deepEqual(
+          env.globalCfg["http.noProxy"],
+          ["LOCALHOST", "corp.internal"],
+          "M1: pre-write interrupted pendingWrite must NOT delete user's manual LOCALHOST",
+        );
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        env.cleanup();
+      }
+    }
+
+    // --- M2 (mixed IDE settings edit: port + autoConfigureHttpProxy=false) & M3 (user deletes explicit key) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const t2 = await allocFreePort();
+      const p2 = await allocFreePort();
+      const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+      const managedSock = getDaemonSocketPath(uid, p1);
+      let deleteAutoDuringSwitch = false;
+      const env = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+        },
+        {
+          hooks: {
+            onConfigUpdate: (full, val, cfg) => {
+              if (deleteAutoDuringSwitch && full === "http.proxy" && val === `http://127.0.0.1:${p2}`) {
+                deleteAutoDuringSwitch = false;
+                // M3: User deletes explicit autoConfigureHttpProxy key to reset to default `true`
+                delete cfg["antigravityTether.autoConfigureHttpProxy"];
+                throw new Error("sim-m3-switch-fail");
+              }
+            },
+          },
+        },
+      );
+      let winBSock: net.Socket | null = null;
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
+
+        // Attach Standby B so IDE mixed edit's port switch is rejected
+        const winB = await connectUds(managedSock);
+        winBSock = winB.socket;
+        sendNdjson(winB.socket, {
+          type: "HELLO",
+          windowId: "standby-m2",
+          pid: process.pid,
+          expectedProxyPort: p1,
+          expectedTunnelPort: t1,
+          protocolVersion: PROTOCOL_VERSION,
+        });
+        await winB.waitFor((m) => m.type === "WELCOME");
+
+        // M2: Single IDE settings edit changes BOTH tunnelPort -> t2 AND autoConfigureHttpProxy -> false
+        env.globalCfg["antigravityTether.tunnelPort"] = t2;
+        env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
+        env.fireConfigChange();
+
+        // Port rolls back to t1, while surviving autoConfigureHttpProxy=false takes effect & clears Machine http.proxy!
+        assert.equal(
+          await waitUntil(
+            () =>
+              env.globalCfg["antigravityTether.tunnelPort"] === t1 &&
+              env.globalCfg["antigravityTether.autoConfigureHttpProxy"] === false &&
+              env.globalCfg["http.proxy"] === undefined,
+            4_000,
+          ),
+          true,
+          "M2: surviving autoConfigureHttpProxy=false must take effect and clean up Machine http.proxy after port rejection",
+        );
+
+        // Disconnect Standby B so sole-window port switch proceeds into M3 test
+        winB.socket.destroy();
+        winBSock = null;
+        assert.equal(
+          await waitUntil(async () => {
+            const probe = await connectUds(managedSock);
+            sendNdjson(probe.socket, { type: "GET_STATUS", requestId: "m3-chk" });
+            const st = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "m3-chk");
+            probe.socket.destroy();
+            return st.type === "STATUS_UPDATE" && st.status.connectedWindows === 1;
+          }),
+          true,
+        );
+
+        // M3: Start with explicit autoConfigureHttpProxy=false, Panel saves true + p2,
+        // user deletes autoConfigureHttpProxy key while switch fails -> rollback MUST NOT write false back!
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
+        assert.ok(bridge);
+        deleteAutoDuringSwitch = true;
+        await assert.rejects(
+          () =>
+            bridge.onSaveRemoteSettings({
+              remoteProxyPort: p2,
+              tunnelPort: t1,
+              remoteIdleTimeoutMinutes: 15,
+              bootQueueTimeoutMs: 12_000,
+              autoConfigureHttpProxy: true,
+            }),
+          /sim-m3-switch-fail/,
+        );
+        assert.equal(env.globalCfg["antigravityTether.remoteProxyPort"], p1);
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(env.globalCfg, "antigravityTether.autoConfigureHttpProxy"),
+          false,
+          "M3: rollback must skip key deleted by user instead of overwriting reset back to false",
+        );
+
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        winBSock?.destroy();
         env.cleanup();
       }
     }

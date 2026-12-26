@@ -23,7 +23,6 @@ export interface TakeoverServerIpcMessage {
   tunnelPort: number;
   bindHost: string;
   socketPath: string;
-  extensionVersion?: string;
   idleTimeoutMs?: number;
   standbyGraceMs?: number;
   bootQueueTimeoutMs?: number;
@@ -498,7 +497,6 @@ function startEarlyBindAndFork(
         bindHost,
         "--socket-path",
         finalSocketPath,
-        ...(options.extensionVersion ? ["--extension-version", options.extensionVersion] : []),
         ...(options.workerArgs ?? []),
       ];
 
@@ -557,7 +555,6 @@ function startEarlyBindAndFork(
             tunnelPort,
             bindHost,
             socketPath: finalSocketPath,
-            extensionVersion: options.extensionVersion,
             idleTimeoutMs: options.idleTimeoutMs,
             standbyGraceMs: options.standbyGraceMs ?? DEFAULT_STANDBY_GRACE_MS,
             bootQueueTimeoutMs:

@@ -403,9 +403,6 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     this.actualTunnelPort = msg.tunnelPort;
     this.config.tunnelPort = msg.tunnelPort;
     this.socketPath = msg.socketPath;
-    if (msg.extensionVersion) {
-      this.daemonExtensionVersion = msg.extensionVersion;
-    }
     if (msg.idleTimeoutMs !== undefined) {
       this.idleTimeoutMsOverride = msg.idleTimeoutMs;
     }
@@ -2025,7 +2022,6 @@ interface ParsedDaemonCliArgs {
   tunnelPort?: number;
   bindHost?: string;
   socketPath?: string;
-  extensionVersion?: string;
 }
 
 function parseDaemonCliArgs(argv: readonly string[]): ParsedDaemonCliArgs {
@@ -2058,10 +2054,6 @@ function parseDaemonCliArgs(argv: readonly string[]): ParsedDaemonCliArgs {
   if (socketPath !== undefined) {
     result.socketPath = socketPath;
   }
-  const extensionVersion = readOpt("--extension-version");
-  if (extensionVersion !== undefined) {
-    result.extensionVersion = extensionVersion;
-  }
 
   return result;
 }
@@ -2086,7 +2078,6 @@ async function runDaemonCli(cliArgs: ParsedDaemonCliArgs): Promise<void> {
     tunnelPort: cliArgs.tunnelPort,
     bindHost: cliArgs.bindHost,
     socketPath: cliArgs.socketPath,
-    extensionVersion: cliArgs.extensionVersion,
     onExit: (code) => {
       process.exit(code);
     },

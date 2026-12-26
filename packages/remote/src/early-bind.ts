@@ -15,12 +15,15 @@ import {
   type RemoteRuntimeConfig,
 } from "@antigravity-tether/shared";
 
+declare const __ANTIGRAVITY_TETHER_VERSION__: string | undefined;
+
 export interface TakeoverServerIpcMessage {
   type: "TAKEOVER_SERVER";
   remoteProxyPort: number;
   tunnelPort: number;
   bindHost: string;
   socketPath: string;
+  extensionVersion?: string;
   idleTimeoutMs?: number;
   standbyGraceMs?: number;
   bootQueueTimeoutMs?: number;
@@ -149,31 +152,23 @@ export function probeDaemonSocket(socketPath: string, timeoutMs = 150): Promise<
   });
 }
 
-function waitForDaemonSocket(
+async function waitForDaemonSocket(
   socketPath: string,
   totalTimeoutMs: number,
   probeTimeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + totalTimeoutMs;
-
-  const attempt = (): Promise<boolean> => {
-    return probeDaemonSocket(socketPath, probeTimeoutMs).then((alive) => {
-      if (alive) {
-        return true;
-      }
-      if (Date.now() >= deadline) {
-        return false;
-      }
-      return new Promise<boolean>((resolve) => {
-        const t = setTimeout(() => {
-          resolve(attempt());
-        }, 50);
-        t.unref?.();
-      });
-    });
-  };
-
-  return attempt();
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (await probeDaemonSocket(socketPath, Math.min(probeTimeoutMs, Math.max(1, remaining)))) {
+      return true;
+    }
+    const waitMs = Math.min(50, deadline - Date.now());
+    if (waitMs <= 0) {
+      return false;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+  }
 }
 
 function sendIpcWithHandle(
@@ -225,7 +220,11 @@ function isOwnedLegacySocket(legacyPath: string, uid: number): boolean {
  * daemon socket so its existing semver upgrade-step-aside logic shuts it down cleanly.
  * Sends NO token, NO config, and NEVER reads or trusts any response bytes.
  */
-function sendOneWayLegacyUpgradeNudge(legacyPath: string, extensionVersion: string): Promise<void> {
+function sendOneWayLegacyUpgradeNudge(
+  legacyPath: string,
+  extensionVersion: string,
+  timeoutMs = 150,
+): Promise<void> {
   return new Promise<void>((resolve) => {
     let settled = false;
     const finish = (): void => {
@@ -239,7 +238,7 @@ function sendOneWayLegacyUpgradeNudge(legacyPath: string, extensionVersion: stri
     };
 
     const sock = net.createConnection(legacyPath);
-    const timer = setTimeout(finish, 150);
+    const timer = setTimeout(finish, Math.max(1, timeoutMs));
     timer.unref?.();
 
     sock.once("connect", () => {
@@ -259,24 +258,13 @@ function sendOneWayLegacyUpgradeNudge(legacyPath: string, extensionVersion: stri
   });
 }
 
-function waitUntilLegacySocketGone(legacyPath: string, maxWaitMs: number): Promise<void> {
-  const deadline = Date.now() + maxWaitMs;
-  const poll = (): Promise<void> => {
-    try {
-      fs.lstatSync(legacyPath);
-    } catch {
-      return Promise.resolve();
-    }
-    if (Date.now() >= deadline) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      setTimeout(() => {
-        resolve(poll());
-      }, 40);
-    });
-  };
-  return poll();
+function resolveExtensionVersion(explicit?: string): string {
+  if (explicit) {
+    return explicit;
+  }
+  return typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
+    ? __ANTIGRAVITY_TETHER_VERSION__
+    : "0.2.4";
 }
 
 /**
@@ -291,12 +279,15 @@ function startEarlyBindAndFork(
   bindHost: string,
   initialSocketPath: string,
   explicitSocketPath: boolean,
+  deadlineMs = Date.now() + (options.handoverTimeoutMs ?? 5_000),
   legacyNudgeAttempted = false,
 ): Promise<EnsureRemoteDaemonResult> {
   const probeTimeoutMs = options.probeTimeoutMs ?? 150;
   const handoverTimeoutMs = options.handoverTimeoutMs ?? 5_000;
+  const remainingMs = (): number => Math.max(0, deadlineMs - Date.now());
   const maxEarlySockets = Math.max(1, options.maxEarlySockets ?? DEFAULT_MAX_EARLY_SOCKETS);
   const workerScriptPath = options.workerScriptPath ?? resolveDefaultWorkerScriptPath();
+  const extVersion = resolveExtensionVersion(options.extensionVersion);
 
   // SYNCHRONOUS early bind (0-await): create paused server and call .listen() immediately!
   const earlySockets: Array<{
@@ -389,97 +380,92 @@ function startEarlyBindAndFork(
 
     const handoverTimer = setTimeout(() => {
       fail(new Error(`Timed out after ${handoverTimeoutMs}ms waiting for worker FD handover`));
-    }, handoverTimeoutMs);
+    }, Math.max(1, remainingMs()));
     handoverTimer.unref?.();
 
     server.once("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") {
-        // Race with another window on cold start OR a legacy pre-0.2.3 daemon holding the port
-        cleanupSocketsAndServer();
-        const uid = getEffectiveUid();
-        const briefWaitMs = legacyNudgeAttempted
-          ? Math.min(100, handoverTimeoutMs)
-          : Math.min(300, Math.max(50, Math.floor(handoverTimeoutMs / 3)));
-        const allowLegacyCheck = !explicitSocketPath || options.legacyBaseDir !== undefined;
-        const legacyPath = allowLegacyCheck
-          ? getLegacyDaemonSocketPath(uid, remoteProxyPort, options.legacyBaseDir)
-          : null;
+      if (err.code !== "EADDRINUSE") {
+        fail(err);
+        return;
+      }
+      // Unified EADDRINUSE recovery strictly bounded by deadlineMs
+      cleanupSocketsAndServer();
+      clearTimeout(handoverTimer);
+      const uid = getEffectiveUid();
+      const allowLegacyCheck = !explicitSocketPath || options.legacyBaseDir !== undefined;
+      const legacyPath = allowLegacyCheck
+        ? getLegacyDaemonSocketPath(uid, remoteProxyPort, options.legacyBaseDir)
+        : null;
+      const succeedWarm = (): void =>
+        succeed({ coldStart: false, socketPath: initialSocketPath, earlySocketsTransferred: 0 });
+      const probeNow = (): Promise<boolean> =>
+        probeDaemonSocket(initialSocketPath, Math.min(probeTimeoutMs, Math.max(1, remainingMs())));
 
-        void (async () => {
-          try {
-            // 1. Wait briefly for a concurrent 0.2.4 cold-start winner
-            const aliveBrief = await waitForDaemonSocket(
-              initialSocketPath,
-              briefWaitMs,
-              probeTimeoutMs,
+      void (async () => {
+        try {
+          if (await probeNow()) {
+            succeedWarm();
+            return;
+          }
+
+          if (!legacyNudgeAttempted && legacyPath !== null && isOwnedLegacySocket(legacyPath, uid)) {
+            await sendOneWayLegacyUpgradeNudge(
+              legacyPath,
+              extVersion,
+              Math.min(150, Math.max(1, remainingMs())),
             );
-            if (aliveBrief) {
-              succeed({
-                coldStart: false,
-                socketPath: initialSocketPath,
-                earlySocketsTransferred: 0,
-              });
-              return;
-            }
-
-            // 2. H1 (Option 1B): One-time fire-and-forget upgrade nudge to a same-UID legacy socket
-            if (legacyPath !== null) {
-              if (legacyNudgeAttempted) {
-                fail(new LegacyDaemonConflictError(legacyPath, remoteProxyPort));
+            const legacyPollDeadline = Math.min(
+              deadlineMs,
+              Date.now() + Math.min(1_000, Math.max(100, Math.floor(remainingMs() / 2))),
+            );
+            while (Date.now() < legacyPollDeadline) {
+              if (await probeNow()) {
+                succeedWarm();
                 return;
               }
-              if (isOwnedLegacySocket(legacyPath, uid)) {
-                clearTimeout(handoverTimer);
-                await sendOneWayLegacyUpgradeNudge(legacyPath, options.extensionVersion ?? "0.2.4");
-                const legacyWaitMs = Math.min(
-                  1_000,
-                  Math.max(100, handoverTimeoutMs - briefWaitMs - 200),
-                );
-                await waitUntilLegacySocketGone(legacyPath, legacyWaitMs);
-                await new Promise<void>((r) => {
-                  setTimeout(r, 40);
-                });
-                const retried = await startEarlyBindAndFork(
+              if (!isOwnedLegacySocket(legacyPath, uid)) {
+                break;
+              }
+              const stepMs = Math.min(40, legacyPollDeadline - Date.now());
+              if (stepMs > 0) {
+                await new Promise<void>((r) => setTimeout(r, stepMs));
+              }
+            }
+            if (remainingMs() > 0) {
+              succeed(
+                await startEarlyBindAndFork(
                   options,
                   remoteProxyPort,
                   tunnelPort,
                   bindHost,
                   initialSocketPath,
                   explicitSocketPath,
+                  deadlineMs,
                   true,
-                );
-                succeed(retried);
-                return;
-              }
-            }
-
-            // 3. No legacy socket: wait remaining handoverTimeoutMs for concurrent cold-start winner
-            const remainingWaitMs = Math.max(0, handoverTimeoutMs - briefWaitMs);
-            const aliveLate =
-              remainingWaitMs > 0
-                ? await waitForDaemonSocket(initialSocketPath, remainingWaitMs, probeTimeoutMs)
-                : false;
-            if (aliveLate) {
-              succeed({
-                coldStart: false,
-                socketPath: initialSocketPath,
-                earlySocketsTransferred: 0,
-              });
+                ),
+              );
               return;
             }
-
-            fail(
-              new Error(
-                `Port ${bindHost}:${remoteProxyPort} is already in use and daemon socket ${initialSocketPath} did not become reachable`,
-              ),
-            );
-          } catch (recoveryErr) {
-            fail(recoveryErr instanceof Error ? recoveryErr : new Error(String(recoveryErr)));
           }
-        })();
-        return;
-      }
-      fail(err);
+
+          if (remainingMs() > 0 && (await waitForDaemonSocket(initialSocketPath, remainingMs(), probeTimeoutMs))) {
+            succeedWarm();
+            return;
+          }
+
+          if (legacyPath !== null && isOwnedLegacySocket(legacyPath, uid)) {
+            fail(new LegacyDaemonConflictError(legacyPath, remoteProxyPort));
+            return;
+          }
+          fail(
+            new Error(
+              `Port ${bindHost}:${remoteProxyPort} is already in use and daemon socket ${initialSocketPath} did not become reachable`,
+            ),
+          );
+        } catch (recoveryErr) {
+          fail(recoveryErr instanceof Error ? recoveryErr : new Error(String(recoveryErr)));
+        }
+      })();
     });
 
     server.once("listening", () => {
@@ -512,6 +498,7 @@ function startEarlyBindAndFork(
         bindHost,
         "--socket-path",
         finalSocketPath,
+        ...(options.extensionVersion ? ["--extension-version", options.extensionVersion] : []),
         ...(options.workerArgs ?? []),
       ];
 
@@ -570,6 +557,7 @@ function startEarlyBindAndFork(
             tunnelPort,
             bindHost,
             socketPath: finalSocketPath,
+            extensionVersion: options.extensionVersion,
             idleTimeoutMs: options.idleTimeoutMs,
             standbyGraceMs: options.standbyGraceMs ?? DEFAULT_STANDBY_GRACE_MS,
             bootQueueTimeoutMs:
@@ -659,8 +647,8 @@ function startEarlyBindAndFork(
  *   and transfers both the listening server FD and all buffered early client sockets via
  *   `SCM_RIGHTS` IPC with zero dropped connections.
  * - **Warm start** (Unix socket exists & responds): returns immediately without re-binding.
- * - **Stale socket** (Unix socket exists but connection refused): unlinks stale socket and
- *   performs early bind + handover.
+ * - **Stale socket** (Unix socket exists but connection refused): performs early bind + handover
+ *   and lets the winning worker (which owns TCP listen) clean up the stale UDS path safely.
  */
 export function ensureRemoteDaemon(
   options: EnsureRemoteDaemonOptions = {},

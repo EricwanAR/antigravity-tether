@@ -23,6 +23,8 @@ import {
   getDaemonSocketPath,
   MuxSession,
   NdjsonFramer,
+  normalizeLogLevel,
+  normalizeRoutingMode,
   parseSemver,
   PROTOCOL_VERSION,
   sendNdjson,
@@ -36,8 +38,8 @@ import {
   type LogLevel,
   type RemoteDiagnosticsResult,
   type RemoteExtToDaemonMessage,
+  type RemoteHelloMessage,
   type RemoteRuntimeConfig,
-  type RoutingMode,
   type TrafficStats,
   type TunnelState,
 } from "@antigravity-tether/shared";
@@ -55,16 +57,7 @@ import {
 import { DaemonLogger, DEFAULT_DAEMON_LOG_MAX_BYTES } from "./logger.ts";
 import { ProcClassifier, type ProcClassifierOptions } from "./proc-classifier.ts";
 
-export type ExtendedRemoteHelloMessage = Extract<RemoteExtToDaemonMessage, { type: "HELLO" }> & {
-  ppid?: number;
-  execPath?: string;
-  extensionPath?: string;
-  extensionVersion?: string;
-};
-
-export type IncomingRemoteExtMessage =
-  | ExtendedRemoteHelloMessage
-  | Exclude<RemoteExtToDaemonMessage, { type: "HELLO" }>;
+declare const __ANTIGRAVITY_TETHER_VERSION__: string | undefined;
 
 export const DEFAULT_MAX_BOOT_QUEUE_SIZE = 256;
 export const DEFAULT_CORE_IDE_RESERVED_SLOTS = 64;
@@ -77,6 +70,7 @@ export interface RemoteProxyDaemonOptions {
   tunnelPort?: number;
   bindHost?: string;
   socketPath?: string;
+  extensionVersion?: string;
   logFilePath?: string;
   logMaxBytes?: number;
   idleTimeoutMs?: number;
@@ -121,6 +115,7 @@ interface WindowClient {
   protocolVersion: number;
   connectedAt: number;
   lastHeartbeatAt: number;
+  statsSubscribed: boolean;
 }
 
 interface BootQueueEntry {
@@ -129,17 +124,6 @@ interface BootQueueEntry {
   timer: ReturnType<typeof setTimeout>;
   clientSocket: net.Socket;
   onClientClose: () => void;
-}
-
-function normalizeRoutingMode(value: unknown): RoutingMode {
-  return value === "domain" ? "domain" : DEFAULT_ROUTING_MODE;
-}
-
-function normalizeLogLevel(value: unknown): LogLevel {
-  if (value === "debug" || value === "info" || value === "warn" || value === "error") {
-    return value;
-  }
-  return DEFAULT_LOG_LEVEL;
 }
 
 function buildInitialConfig(options: RemoteProxyDaemonOptions): RemoteRuntimeConfig {
@@ -234,9 +218,8 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
   private readonly allTunnelSockets = new Set<net.Socket>();
   private lastUnauthCapWarnAt = 0;
   private readonly windows = new Map<string, WindowClient>();
-  private readonly statsSubscribers = new Set<string>();
   private readonly knownExtensionPaths = new Set<string>();
-  private daemonExtensionVersion: string | null = null;
+  private daemonExtensionVersion: string | null;
 
   private leaderWindowId: string | null = null;
   private activeToken: Buffer | null = null;
@@ -270,6 +253,11 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     this.explicitSocketPath = options.socketPath !== undefined;
     this.socketPath =
       options.socketPath ?? getDaemonSocketPath(getEffectiveUid(), this.actualProxyPort);
+    this.daemonExtensionVersion =
+      options.extensionVersion ??
+      (typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
+        ? __ANTIGRAVITY_TETHER_VERSION__
+        : null);
     this.explicitLogFilePath = options.logFilePath !== undefined;
     this.logMaxBytes = options.logMaxBytes ?? DEFAULT_DAEMON_LOG_MAX_BYTES;
     this.maxBootQueueSize = Math.max(1, options.maxBootQueueSize ?? DEFAULT_MAX_BOOT_QUEUE_SIZE);
@@ -415,6 +403,9 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     this.actualTunnelPort = msg.tunnelPort;
     this.config.tunnelPort = msg.tunnelPort;
     this.socketPath = msg.socketPath;
+    if (msg.extensionVersion) {
+      this.daemonExtensionVersion = msg.extensionVersion;
+    }
     if (msg.idleTimeoutMs !== undefined) {
       this.idleTimeoutMsOverride = msg.idleTimeoutMs;
     }
@@ -831,7 +822,6 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       win.socket.destroy();
     }
     this.windows.clear();
-    this.statsSubscribers.clear();
     this.leaderWindowId = null;
 
     // M11: Stop accepting new connections first, drain active proxy sockets with bounded deadline.
@@ -1386,7 +1376,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
           } satisfies DaemonToRemoteExtMessage);
           return;
         }
-        const msg = raw as IncomingRemoteExtMessage;
+        const msg = raw as RemoteExtToDaemonMessage;
         if (msg.type === "HELLO") {
           registeredWindowId = msg.windowId;
         }
@@ -1418,7 +1408,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     });
   }
 
-  private handleUdsMessage(socket: net.Socket, msg: IncomingRemoteExtMessage): void {
+  private handleUdsMessage(socket: net.Socket, msg: RemoteExtToDaemonMessage): void {
     switch (msg.type) {
       case "HELLO":
         this.handleWindowHello(socket, msg);
@@ -1501,14 +1491,17 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       }
 
       case "SUBSCRIBE_STATS": {
+        // M4: Track stats subscription per verified registered window (ignore unregistered/mismatched sockets)
+        const win = this.windows.get(msg.windowId);
+        if (!win || win.socket !== socket) {
+          return;
+        }
+        win.statsSubscribed = msg.enabled;
         if (msg.enabled) {
-          this.statsSubscribers.add(msg.windowId);
           sendNdjson(socket, {
             type: "STATUS_UPDATE",
             status: this.getStatusSnapshot(),
           } satisfies DaemonToRemoteExtMessage);
-        } else {
-          this.statsSubscribers.delete(msg.windowId);
         }
         break;
       }
@@ -1564,10 +1557,9 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
   }
 
-  private handleWindowHello(socket: net.Socket, msg: ExtendedRemoteHelloMessage): void {
-    // Upgrade safety (H3): if incoming client speaks a newer protocolVersion or strictly newer
-    // semver extensionVersion, explicitly notify & close the triggering socket, then shut down
-    // cleanly so udsServer.close() never deadlocks and the upgraded extension takes over immediately.
+  private handleWindowHello(socket: net.Socket, msg: RemoteHelloMessage): void {
+    // Upgrade safety (H3 / M5): check protocol/semver upgrade against already-known daemonExtensionVersion;
+    // NEVER mutate daemonExtensionVersion before port-mismatch validation!
     if (msg.protocolVersion > PROTOCOL_VERSION) {
       this.logger.info(
         `Newer protocolVersion ${msg.protocolVersion} > ${PROTOCOL_VERSION} detected; stepping aside`,
@@ -1580,28 +1572,24 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       void this.shutdown("protocol-upgrade", 0);
       return;
     }
-    if (msg.extensionVersion) {
-      if (this.daemonExtensionVersion === null) {
-        this.daemonExtensionVersion = msg.extensionVersion;
-      } else {
-        const currentVer = parseSemver(this.daemonExtensionVersion);
-        const incomingVer = parseSemver(msg.extensionVersion);
-        if (currentVer && incomingVer && compareSemver(incomingVer, currentVer) > 0) {
-          this.logger.info(
-            `Newer extensionVersion ${msg.extensionVersion} > ${this.daemonExtensionVersion} detected; stepping aside`,
-          );
-          sendNdjson(socket, {
-            type: "SHUTTING_DOWN",
-            reason: "extension-upgrade",
-          } satisfies DaemonToRemoteExtMessage);
-          socket.end();
-          void this.shutdown("extension-upgrade", 0);
-          return;
-        }
+    if (msg.extensionVersion && this.daemonExtensionVersion !== null) {
+      const currentVer = parseSemver(this.daemonExtensionVersion);
+      const incomingVer = parseSemver(msg.extensionVersion);
+      if (currentVer && incomingVer && compareSemver(incomingVer, currentVer) > 0) {
+        this.logger.info(
+          `Newer extensionVersion ${msg.extensionVersion} > ${this.daemonExtensionVersion} detected; stepping aside`,
+        );
+        sendNdjson(socket, {
+          type: "SHUTTING_DOWN",
+          reason: "extension-upgrade",
+        } satisfies DaemonToRemoteExtMessage);
+        socket.end();
+        void this.shutdown("extension-upgrade", 0);
+        return;
       }
     }
 
-    // H3: Reject port-mismatched HELLO BEFORE mutating windows, anchors, timers, config, or Leader!
+    // H3: Reject port-mismatched HELLO BEFORE mutating windows, anchors, timers, config, version, or Leader!
     if (
       (msg.expectedProxyPort !== undefined && msg.expectedProxyPort !== this.actualProxyPort) ||
       (msg.expectedTunnelPort !== undefined && msg.expectedTunnelPort !== this.actualTunnelPort)
@@ -1623,6 +1611,10 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       return;
     }
 
+    if (this.daemonExtensionVersion === null && msg.extensionVersion) {
+      this.daemonExtensionVersion = msg.extensionVersion;
+    }
+
     const now = Date.now();
     const existing = this.windows.get(msg.windowId);
     if (existing && existing.socket !== socket) {
@@ -1640,6 +1632,7 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       protocolVersion: msg.protocolVersion,
       connectedAt: now,
       lastHeartbeatAt: now,
+      statsSubscribed: false,
     };
     this.windows.set(msg.windowId, client);
 
@@ -1713,7 +1706,6 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
 
     this.windows.delete(windowId);
-    this.statsSubscribers.delete(windowId);
     this.classifier.unregisterAnchor(windowId);
 
     const wasLeader = this.leaderWindowId === windowId;
@@ -1863,9 +1855,18 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     this.statusBroadcastTimer.unref?.();
   }
 
+  private hasStatsSubscriber(): boolean {
+    for (const win of this.windows.values()) {
+      if (win.statsSubscribed) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private scheduleTrafficBroadcast(): void {
     if (
-      this.statsSubscribers.size === 0 ||
+      !this.hasStatsSubscriber() ||
       this.trafficBroadcastTimer !== null ||
       this.stopping
     ) {
@@ -1873,16 +1874,15 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
     }
     this.trafficBroadcastTimer = setTimeout(() => {
       this.trafficBroadcastTimer = null;
-      if (this.statsSubscribers.size === 0 || this.stopping) {
+      if (this.stopping || !this.hasStatsSubscriber()) {
         return;
       }
       const msg: DaemonToRemoteExtMessage = {
         type: "STATUS_UPDATE",
         status: this.getStatusSnapshot(),
       };
-      for (const windowId of this.statsSubscribers) {
-        const win = this.windows.get(windowId);
-        if (win) {
+      for (const win of this.windows.values()) {
+        if (win.statsSubscribed) {
           sendNdjson(win.socket, msg);
         }
       }
@@ -2025,6 +2025,7 @@ interface ParsedDaemonCliArgs {
   tunnelPort?: number;
   bindHost?: string;
   socketPath?: string;
+  extensionVersion?: string;
 }
 
 function parseDaemonCliArgs(argv: readonly string[]): ParsedDaemonCliArgs {
@@ -2057,6 +2058,10 @@ function parseDaemonCliArgs(argv: readonly string[]): ParsedDaemonCliArgs {
   if (socketPath !== undefined) {
     result.socketPath = socketPath;
   }
+  const extensionVersion = readOpt("--extension-version");
+  if (extensionVersion !== undefined) {
+    result.extensionVersion = extensionVersion;
+  }
 
   return result;
 }
@@ -2081,6 +2086,7 @@ async function runDaemonCli(cliArgs: ParsedDaemonCliArgs): Promise<void> {
     tunnelPort: cliArgs.tunnelPort,
     bindHost: cliArgs.bindHost,
     socketPath: cliArgs.socketPath,
+    extensionVersion: cliArgs.extensionVersion,
     onExit: (code) => {
       process.exit(code);
     },

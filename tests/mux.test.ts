@@ -36,7 +36,7 @@ import {
   isVersionAtLeast,
   matchDomainPattern,
   matchesAnyPattern,
-  mergeNoProxy,
+  mergeNoProxyEntries,
   normalizeHostname,
   parseSemver,
   parseTunnelUri,
@@ -820,12 +820,13 @@ describe("shared utilities: version, domain, uri, and ipc/protocol", () => {
     assert.equal(shouldBypassProxy("api.openai.com"), false);
     assert.equal(matchesAnyPattern("foo.googleapis.com", ["*.googleapis.com"]), true);
 
-    const merged = mergeNoProxy("corp.example.com, LOCALHOST, 10.0.0.0/8", DEFAULT_NO_PROXY);
-    const parts = merged.split(",");
+    const { merged: parts, added } = mergeNoProxyEntries("corp.example.com, LOCALHOST, 10.0.0.0/8", DEFAULT_NO_PROXY);
     assert.equal(parts[0], "corp.example.com");
     assert.equal(parts.filter((p) => p.toLowerCase() === "localhost").length, 1);
     assert.ok(parts.includes("::1"));
     assert.ok(parts.includes("192.168.0.0/16"));
+    assert.ok(added.includes("::1"));
+    assert.equal(added.some((p) => p.toLowerCase() === "localhost"), false);
   });
 
   it("parses mapped tunnel URIs and produces IPv4/IPv6 loopback candidates", () => {

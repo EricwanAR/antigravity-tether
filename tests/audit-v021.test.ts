@@ -45,6 +45,12 @@ import {
   type LocalWorkerToExtMessage,
   type RemoteRuntimeConfig,
 } from "../packages/shared/src/index.ts";
+import {
+  allocFreePort,
+  createRemoteExtensionHarness,
+  isPortOpen,
+  waitUntil,
+} from "./helpers/remote-ext-harness.ts";
 
 function getPort(server: net.Server | http.Server): number {
   const addr = server.address();
@@ -546,221 +552,121 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
   });
 
   it("v0.2.2 H1–H4 & M1–M4: full-stage bundled extension.js fault injection, ownership, shared daemon & disabled-save", async () => {
-    const harnessScript = `
-      const Module = require("node:module");
-      const assert = require("node:assert/strict");
-      const net = require("node:net");
-      const fs = require("node:fs");
-      const os = require("node:os");
-      const path = require("node:path");
-
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "at-ext-v022-"));
-      const allocPort = async () => {
-        const s = net.createServer();
-        await new Promise((r) => s.listen(0, "127.0.0.1", r));
-        const p = s.address().port;
-        await new Promise((r) => s.close(r));
-        return p;
-      };
-      const isPortOpen = (port) => new Promise((res) => {
-        const s = net.connect(port, "127.0.0.1");
-        s.once("connect", () => { s.destroy(); res(true); });
-        s.once("error", () => res(false));
-      });
-      const waitUntil = async (fn, ms = 3000) => {
-        const deadline = Date.now() + ms;
-        while (Date.now() < deadline) {
-          if (await fn()) return true;
-          await new Promise((r) => setTimeout(r, 40));
-        }
-        return false;
-      };
-
-      const makeEnv = (initialCfg, initialState, hooks = {}) => {
-        const globalCfg = { ...initialCfg };
-        const globalStateMap = new Map(initialState);
-        const commands = new Map();
-        const cfgListeners = [];
-        let panelBridge = null;
-        const mockVscode = {
-          env: {
-            remoteName: "ssh-remote",
-            language: "en",
-            appRoot: tmpDir,
-            asExternalUri: async (u) => u,
-          },
-          Uri: { parse: (s) => ({ toString: () => s }) },
-          ConfigurationTarget: { Global: 1 },
-          window: {
-            createOutputChannel: () => ({ info() {}, warn() {}, error() {}, debug() {}, show() {}, dispose() {} }),
-            showWarningMessage: async () => "Disable & Clean Up",
-            showErrorMessage: async () => undefined,
-            showInformationMessage: async () => undefined,
-            showQuickPick: async () => undefined,
-          },
-          commands: {
-            registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; },
-            executeCommand: async (id, arg) => {
-              if (id === "antigravityTether.internal.local.connectTunnel") {
-                return { ok: true, status: { state: "connected", localProxy: { host: "127.0.0.1", port: 7890, type: "http" }, tunnelEndpoint: null, rttMs: 1, activeStreams: 0, totalStreams: 0, bytesUp: 0, bytesDown: 0, connectedAt: Date.now(), reconnectAttempt: 0, lastError: null, pid: null } };
-              }
-              if (commands.has(id)) return commands.get(id)(arg);
-              return undefined;
-            },
-          },
-          workspace: {
-            getConfiguration: (section) => ({
-              get: (k, def) => (section + "." + k) in globalCfg ? globalCfg[section + "." + k] : def,
-              inspect: (k) => ({ globalValue: globalCfg[section + "." + k] }),
-              update: async (k, val) => {
-                const full = section + "." + k;
-                if (hooks.onConfigUpdate) await hooks.onConfigUpdate(full, val, globalCfg);
-                if (val === undefined) delete globalCfg[full];
-                else globalCfg[full] = val;
-                for (const cb of cfgListeners) cb({ affectsConfiguration: (s) => full.startsWith(s) });
-              },
-            }),
-            onDidChangeConfiguration: (cb) => { cfgListeners.push(cb); return { dispose() {} }; },
-          },
-        };
-        const ctx = {
-          extensionPath: tmpDir,
-          extension: { packageJSON: { version: "0.2.2" } },
-          subscriptions: [],
-          globalState: {
-            get: (k) => globalStateMap.get(k),
-            update: async (k, v) => {
-              if (hooks.onStateUpdate) await hooks.onStateUpdate(k, v);
-              if (v === undefined) globalStateMap.delete(k);
-              else globalStateMap.set(k, v);
-            },
-          },
-        };
-        const fireConfig = () => { for (const cb of cfgListeners) cb({ affectsConfiguration: (s) => s === "antigravityTether" }); };
-        const setPanelBridge = (b) => { panelBridge = b; };
-        const getPanelBridge = () => panelBridge;
-        return { globalCfg, globalStateMap, commands, mockVscode, ctx, fireConfig, setPanelBridge, getPanelBridge };
-      };
-
-      const origLoad = Module._load;
-      let activeMock = null;
-      let activePanelHook = null;
-      Module._load = function (request, parent, isMain) {
-        if (request === "vscode") return activeMock;
-        if (request === "./panel.js" && activePanelHook) {
-          return {
-            createTetherPanel: (bridge) => {
-              activePanelHook(bridge);
-              return { reveal() {}, postState() {}, dispose() {} };
-            },
-          };
-        }
-        return origLoad.apply(this, arguments);
-      };
-      const extPath = ${JSON.stringify(resolve("packages/remote/dist/extension.js"))};
-      const loadFreshExt = () => {
-        delete require.cache[require.resolve(extPath)];
-        return require(extPath);
-      };
-
-      (async () => {
-        const keepAlive = setTimeout(() => {}, 15_000);
-
-        // --- Scenario A: H4 (no ownership record never touches user settings) ---
+    // --- Scenario A: H4 (no ownership record never touches user settings) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": false,
-            "http.proxy": "http://127.0.0.1:" + p1,
-            "remote.portsAttributes": {
-              [String(t1)]: { label: "UserDefined", onAutoForward: "silent", protocol: "https" },
-            },
-          }, []);
-          activeMock = env.mockVscode;
-          const ext = loadFreshExt();
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => isPortOpen(p1)), true, "Scenario A daemon should listen");
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(env.globalCfg["http.proxy"], "http://127.0.0.1:" + p1, "H4: unowned http.proxy must stay intact");
-          assert.deepEqual(
-            env.globalCfg["remote.portsAttributes"][String(t1)],
-            { label: "UserDefined", onAutoForward: "silent", protocol: "https" },
-            "H4: unowned onAutoForward must stay intact",
-          );
-          ext.deactivate();
-        }
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": false,
+          "http.proxy": `http://127.0.0.1:${p1}`,
+          "remote.portsAttributes": {
+            [String(t1)]: { label: "UserDefined", onAutoForward: "silent", protocol: "https" },
+          },
+        },
+        { version: "0.2.2" },
+      );
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => isPortOpen(p1)), true, "Scenario A daemon should listen");
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`, "H4: unowned http.proxy must stay intact");
+        assert.deepEqual(
+          (env.globalCfg["remote.portsAttributes"] as Record<string, unknown>)[String(t1)],
+          { label: "UserDefined", onAutoForward: "silent", protocol: "https" },
+          "H4: unowned onAutoForward must stay intact",
+        );
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        env.cleanup();
+      }
+    }
 
-        // --- Scenario B: H2 (persistent portsAttributes failure must NOT loop-reconnect) + M2 (pre-persist) ---
+    // --- Scenario B: H2 (persistent portsAttributes failure must NOT loop-reconnect) + M2 (pre-persist) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      let udsConnectCount = 0;
+      const origNetConnect = net.createConnection;
+      net.createConnection = ((...args: unknown[]): net.Socket => {
+        if (typeof args[0] === "string" && args[0].endsWith(".sock")) udsConnectCount += 1;
+        return (origNetConnect as (...a: unknown[]) => net.Socket)(...args);
+      }) as typeof net.createConnection;
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          let udsConnectCount = 0;
-          const origNetConnect = net.createConnection;
-          net.createConnection = function (...args) {
-            if (typeof args[0] === "string" && args[0].endsWith(".sock")) udsConnectCount += 1;
-            return origNetConnect.apply(this, args);
-          };
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": true,
-          }, [], {
-            onConfigUpdate: async (full) => {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+        },
+        {
+          version: "0.2.2",
+          hooks: {
+            onConfigUpdate: (full) => {
               if (full === "remote.portsAttributes") throw new Error("readonly-settings");
             },
-          });
-          activeMock = env.mockVscode;
-          const ext = loadFreshExt();
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === "http://127.0.0.1:" + p1), true, "http.proxy written");
-          const initialConnects = udsConnectCount;
-          await new Promise((r) => setTimeout(r, 1_300));
-          net.createConnection = origNetConnect;
-          assert.equal(udsConnectCount, initialConnects, "H2: persistent Machine config failure must NOT cause 1s reconnect storm");
-          // M2: V2 ownership was persisted BEFORE Machine writes, so cleanup still strips http.proxy!
-          assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "M2: V2 backup must already exist before portsAttributes threw");
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(env.globalCfg["http.proxy"], undefined, "M2: pre-persisted backup restored http.proxy cleanly");
-          ext.deactivate();
-        }
+          },
+        },
+      );
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true, "http.proxy written");
+        const initialConnects = udsConnectCount;
+        await new Promise((r) => setTimeout(r, 1_300));
+        net.createConnection = origNetConnect;
+        assert.equal(udsConnectCount, initialConnects, "H2: persistent Machine config failure must NOT cause 1s reconnect storm");
+        assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "M2: V2 backup must already exist before portsAttributes threw");
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(env.globalCfg["http.proxy"], undefined, "M2: pre-persisted backup restored http.proxy cleanly");
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        net.createConnection = origNetConnect;
+        env.cleanup();
+      }
+    }
 
-        // --- Scenario C: H3 (rollback cfg.update failure still recovers old daemon), M1 (legacy v0.2.0 V2 snapshot), M3 (save while disabled), M4 (restore fail during disable) ---
+    // --- Scenario C: H3 (rollback cfg.update failure still recovers old daemon), M1 (legacy v0.2.0 V2 snapshot), M3 (save while disabled), M4 (restore fail during disable) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const p2 = await allocFreePort();
+      const p3 = await allocFreePort();
+      let failProxyWrite = false;
+      let failRollbackPortWrite = false;
+      let failRestoreProxy = false;
+      let proxyWriteFailed = false;
+      let rollbackPortWriteFailed = false;
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          const p2 = await allocPort();
-          const p3 = await allocPort();
-          let failProxyWrite = false;
-          let failRollbackPortWrite = false;
-          let failRestoreProxy = false;
-          let proxyWriteFailed = false;
-          let rollbackPortWriteFailed = false;
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": true,
-            "http.proxy": "http://127.0.0.1:" + p1,
-            "remote.portsAttributes": {
-              [String(t1)]: { label: "Antigravity Tether Tunnel", onAutoForward: "silent" },
-            },
-          }, [
-            // M1: v0.2.0 V2 snapshot (no originalHadLabel) with protocol & requireLocalPort wiped by v0.2.0
-            ["antigravityTether.savedMachineSettings.v2", {
-              proxy: { existed: false, original: undefined, lastWritten: "http://127.0.0.1:" + p1 },
-              noProxy: { existed: true, original: ["corp.internal"], addedEntries: [] },
-              portAttributes: {
-                [String(t1)]: {
-                  existed: true,
-                  original: { label: "custom", protocol: "https", requireLocalPort: true, onAutoForward: "notify" },
-                  lastWrittenLabel: "Antigravity Tether Tunnel",
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+          "http.proxy": `http://127.0.0.1:${p1}`,
+          "remote.portsAttributes": {
+            [String(t1)]: { label: "Antigravity Tether Tunnel", onAutoForward: "silent" },
+          },
+        },
+        {
+          version: "0.2.2",
+          initialState: [
+            [
+              "antigravityTether.savedMachineSettings.v2",
+              {
+                proxy: { existed: false, original: undefined, lastWritten: `http://127.0.0.1:${p1}` },
+                noProxy: { existed: true, original: ["corp.internal"], addedEntries: [] },
+                portAttributes: {
+                  [String(t1)]: {
+                    existed: true,
+                    original: { label: "custom", protocol: "https", requireLocalPort: true, onAutoForward: "notify" },
+                    lastWrittenLabel: "Antigravity Tether Tunnel",
+                  },
                 },
               },
-            }],
-          ], {
-            onConfigUpdate: async (full, val) => {
+            ],
+          ],
+          hooks: {
+            onConfigUpdate: (full, val) => {
               if (failProxyWrite && full === "http.proxy") {
                 failProxyWrite = false;
                 proxyWriteFailed = true;
@@ -776,162 +682,136 @@ describe("Suite 3 & 4 — Shutdown (H3) and bundled RemoteExtensionController (H
                 throw new Error("sim-restore-fail");
               }
             },
-          });
-          activeMock = env.mockVscode;
-          activePanelHook = env.setPanelBridge;
-          const ext = loadFreshExt();
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => isPortOpen(p1)), true, "Scenario C initial daemon running");
+          },
+        },
+      );
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => isPortOpen(p1)), true, "Scenario C initial daemon running");
 
-          // H3: Fail new port switch AND fail rollback remoteProxyPort write -> old daemon p1 MUST STILL recover!
-          failProxyWrite = true;
-          failRollbackPortWrite = true;
-          env.globalCfg["antigravityTether.remoteProxyPort"] = p2;
-          env.fireConfig();
-          assert.equal(
-            await waitUntil(() => proxyWriteFailed && rollbackPortWriteFailed, 4_000),
-            true,
-            "H3: BOTH failProxyWrite and failRollbackPortWrite hooks must actually fire",
-          );
-          assert.equal(proxyWriteFailed, true, "H3: failProxyWrite hook must actually fire during port switch");
-          assert.equal(rollbackPortWriteFailed, true, "H3: failRollbackPortWrite hook must actually fire during rollback");
-          assert.equal(await waitUntil(() => isPortOpen(p1), 3_000), true, "H3: old daemon p1 must be recovered even when rollback cfg.update throws");
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p2)), 3_000), true, "H3: new port p2 must be stopped after rollback");
+        // H3: Fail new port switch AND fail rollback remoteProxyPort write -> old daemon p1 MUST STILL recover!
+        failProxyWrite = true;
+        failRollbackPortWrite = true;
+        env.globalCfg["antigravityTether.remoteProxyPort"] = p2;
+        env.fireConfigChange();
+        assert.equal(
+          await waitUntil(() => proxyWriteFailed && rollbackPortWriteFailed, 4_000),
+          true,
+          "H3: BOTH failProxyWrite and failRollbackPortWrite hooks must actually fire",
+        );
+        assert.equal(proxyWriteFailed, true, "H3: failProxyWrite hook must actually fire during port switch");
+        assert.equal(rollbackPortWriteFailed, true, "H3: failRollbackPortWrite hook must actually fire during rollback");
+        assert.equal(await waitUntil(() => isPortOpen(p1), 3_000), true, "H3: old daemon p1 must be recovered even when rollback cfg.update throws");
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p2)), 3_000), true, "H3: new port p2 must be stopped after rollback");
 
-          // M1: Turn autoConfigureHttpProxy false -> recovers ALL 4 fields from v0.2.0 V2 snapshot!
-          env.globalCfg["antigravityTether.remoteProxyPort"] = p1;
-          env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
-          env.fireConfig();
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === undefined), true, "M1/H6: http.proxy cleared");
-          assert.deepEqual(
-            env.globalCfg["remote.portsAttributes"][String(t1)],
-            { label: "custom", protocol: "https", requireLocalPort: true, onAutoForward: "notify" },
-            "M1: all 4 original fields from legacy v0.2.0 V2 snapshot must be restored",
-          );
+        // M1: Turn autoConfigureHttpProxy false -> recovers ALL 4 fields from v0.2.0 V2 snapshot!
+        env.globalCfg["antigravityTether.remoteProxyPort"] = p1;
+        env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
+        env.fireConfigChange();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === undefined), true, "M1/H6: http.proxy cleared");
+        assert.deepEqual(
+          (env.globalCfg["remote.portsAttributes"] as Record<string, unknown>)[String(t1)],
+          { label: "custom", protocol: "https", requireLocalPort: true, onAutoForward: "notify" },
+          "M1: all 4 original fields from legacy v0.2.0 V2 snapshot must be restored",
+        );
 
-          // Re-enable autoConfigureHttpProxy so backup exists for M4
-          env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = true;
-          env.fireConfig();
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === "http://127.0.0.1:" + p1), true);
+        // Re-enable autoConfigureHttpProxy so backup exists for M4
+        env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = true;
+        env.fireConfigChange();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
 
-          // M4: Fail http.proxy restore during disableAndCleanup -> daemon MUST STILL shut down and backup retained!
-          failRestoreProxy = true;
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true, "M4: daemon must shut down even when restoreMachineSettings throws");
-          assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "M4: backup retained after failed restore");
+        // M4: Fail http.proxy restore during disableAndCleanup -> daemon MUST STILL shut down and backup retained!
+        failRestoreProxy = true;
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true, "M4: daemon must shut down even when restoreMachineSettings throws");
+        assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "M4: backup retained after failed restore");
 
-          // M3: Save new port p3 while disabled via panel bridge -> re-enable boots on p3!
-          env.commands.get("antigravityTether.openPanel")();
-          const bridge = env.getPanelBridge();
-          assert.ok(bridge, "Panel bridge captured");
-          const saveRes = await bridge.onSaveRemoteSettings({
-            remoteProxyPort: p3,
-            tunnelPort: t1,
-            remoteIdleTimeoutMinutes: 15,
-            bootQueueTimeoutMs: 12000,
-            autoConfigureHttpProxy: false,
-          });
-          assert.equal(saveRes.pendingEnable, true, "M3: saving while disabled reports pendingEnable");
-          await bridge.onReconnect();
-          assert.equal(await waitUntil(() => isPortOpen(p3), 3_000), true, "M3: re-enabling must boot daemon on newly saved port p3");
+        // M3: Save new port p3 while disabled via panel bridge -> re-enable boots on p3!
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
+        assert.ok(bridge, "Panel bridge captured");
+        const saveRes = await bridge.onSaveRemoteSettings({
+          remoteProxyPort: p3,
+          tunnelPort: t1,
+          remoteIdleTimeoutMinutes: 15,
+          bootQueueTimeoutMs: 12000,
+          autoConfigureHttpProxy: false,
+        });
+        assert.equal(saveRes.pendingEnable, true, "M3: saving while disabled reports pendingEnable");
+        await bridge.onReconnect();
+        assert.equal(await waitUntil(() => isPortOpen(p3), 3_000), true, "M3: re-enabling must boot daemon on newly saved port p3");
 
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          ext.deactivate();
-          activePanelHook = null;
-        }
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p3)));
+      } finally {
+        env.cleanup();
+      }
+    }
 
-        // --- Scenario D: H1 (two windows sharing daemon — cancelling Window B must NOT kill Window A's daemon!) ---
+    // --- Scenario D: H1 (two windows sharing daemon — cancelling Window B must NOT kill Window A's daemon!) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const envA = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          const envA = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envA.mockVscode;
-          const extA = loadFreshExt();
-          extA.activate(envA.ctx);
-          assert.equal(await waitUntil(() => isPortOpen(p1)), true, "H1: Window A daemon listening");
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.2" },
+      );
+      const envB = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.2" },
+      );
+      const origNetConnect = net.createConnection;
+      try {
+        envA.activate();
+        assert.equal(await waitUntil(() => isPortOpen(p1)), true, "H1: Window A daemon listening");
 
-          // Window B attaches to the SAME shared daemon (coldStart: false); wait deterministically for WELCOME before deactivating
-          let winBWelcomeResolve;
-          const winBWelcomeP = new Promise((res) => {
-            winBWelcomeResolve = res;
-          });
-          const origNetConnect = net.createConnection;
-          net.createConnection = function (...args) {
-            const sock = origNetConnect.apply(this, args);
-            if (typeof args[0] === "string" && args[0].endsWith(".sock")) {
-              let buf = "";
-              const onData = (c) => {
-                buf += c.toString("utf8");
-                if (buf.includes('"type":"WELCOME"')) {
-                  sock.off("data", onData);
-                  winBWelcomeResolve();
-                }
-              };
-              sock.on("data", onData);
-            }
-            return sock;
-          };
-          const envB = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envB.mockVscode;
-          const extB = loadFreshExt();
-          extB.activate(envB.ctx);
-          try {
-            await Promise.race([
-              winBWelcomeP,
-              new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for Window B WELCOME")), 3_000)),
-            ]);
-          } finally {
-            net.createConnection = origNetConnect;
+        // Deterministic barrier: wait until Window B connects to UDS and receives WELCOME
+        let winBWelcomeResolve!: () => void;
+        const winBWelcomeP = new Promise<void>((res) => {
+          winBWelcomeResolve = res;
+        });
+        net.createConnection = ((...args: unknown[]): net.Socket => {
+          const sock = (origNetConnect as (...a: unknown[]) => net.Socket)(...args);
+          if (typeof args[0] === "string" && args[0].endsWith(".sock")) {
+            let buf = "";
+            const onData = (c: Buffer): void => {
+              buf += c.toString("utf8");
+              if (buf.includes('"type":"WELCOME"')) {
+                sock.off("data", onData);
+                winBWelcomeResolve();
+              }
+            };
+            sock.on("data", onData);
           }
-          extB.deactivate();
-          await new Promise((r) => setTimeout(r, 200));
-          assert.equal(await isPortOpen(p1), true, "H1: cancelling Window B MUST NOT shut down Window A's shared daemon");
+          return sock;
+        }) as typeof net.createConnection;
 
-          activeMock = envA.mockVscode;
-          await envA.commands.get("antigravityTether.disableAndCleanup")();
-          extA.deactivate();
-        }
+        envB.activate();
+        await Promise.race([
+          winBWelcomeP,
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for Window B WELCOME")), 3_000)),
+        ]);
+        net.createConnection = origNetConnect;
+        envB.deactivate();
+        await new Promise((r) => setTimeout(r, 200));
+        assert.equal(await isPortOpen(p1), true, "H1: cancelling Window B MUST NOT shut down Window A's shared daemon");
 
-        clearTimeout(keepAlive);
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-        process.stdout.write("EXT_HARNESS_OK");
-      })().catch((err) => {
-        console.error(err);
-        process.exit(1);
-      });
-    `;
-
-    const { spawn } = await import("node:child_process");
-    const output = await new Promise<string>((resolveOut, rejectOut) => {
-      const child = spawn(process.execPath, ["-e", harnessScript], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let out = "";
-      let err = "";
-      child.stdout.on("data", (c: Buffer) => {
-        out += c.toString("utf8");
-      });
-      child.stderr.on("data", (c: Buffer) => {
-        err += c.toString("utf8");
-      });
-      child.once("error", rejectOut);
-      child.once("close", (code) => {
-        if (code !== 0) {
-          rejectOut(new Error(`Extension harness failed (${code}): ${err}`));
-        } else {
-          resolveOut(out);
-        }
-      });
-    });
-    assert.ok(output.includes("EXT_HARNESS_OK"), `Unexpected output: ${output}`);
+        await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        net.createConnection = origNetConnect;
+        envB.cleanup();
+        envA.cleanup();
+      }
+    }
   });
 });
 

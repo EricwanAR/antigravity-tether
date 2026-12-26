@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,6 @@ import { RemoteProxyDaemon } from "../packages/remote/src/worker/remote-proxy-wo
 import {
   getDaemonSocketPath,
   getLegacyDaemonSocketPath,
-  mergeNoProxy,
   mergeNoProxyEntries,
   MuxSession,
   NdjsonFramer,
@@ -25,6 +24,7 @@ import {
   allocFreePort,
   createRemoteExtensionHarness,
   isPortOpen,
+  makeConnectedLocalStatus,
   waitUntil,
 } from "./helpers/remote-ext-harness.ts";
 
@@ -75,13 +75,13 @@ function connectUds(socketPath: string): Promise<{
   });
 }
 
-describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Option 1B)", () => {
+describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Option 1B & M5)", () => {
   it("hands over a 0.2.2 daemon into the 0700 private dir, rejects stubborn legacy sockets, and ignores symlinks", async () => {
     const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
     const legacyBase = mkdtempSync(join(tmpdir(), "at-v024-leg-"));
 
     try {
-      // 1a. Real compliant 0.2.2 daemon (0 windows, 15m idle timeout) steps aside for 0.2.4 one-way nudge!
+      // 1a. Real compliant 0.2.2 daemon (0 windows, 15m idle timeout) steps aside for 0.2.4 one-way nudge
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
       const legacyPath1 = getLegacyDaemonSocketPath(uid, p1, legacyBase);
@@ -93,7 +93,6 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
         pingIntervalMs: 0,
       });
       await legacyDaemon.start();
-      // Register daemonExtensionVersion = "0.2.2" via initial HELLO, then disconnect (0 windows, 15m idle)
       const initClient = await connectUds(legacyPath1);
       sendNdjson(initClient.socket, {
         type: "HELLO",
@@ -101,7 +100,7 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
         pid: process.pid,
         extensionVersion: "0.2.2",
         protocolVersion: PROTOCOL_VERSION,
-      } as never);
+      });
       await initClient.waitFor((m) => m.type === "WELCOME");
       initClient.socket.destroy();
       assert.equal(await waitUntil(() => legacyDaemon.getStatusSnapshot().connectedWindows === 0), true);
@@ -118,7 +117,6 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
       assert.equal(bootRes.socketPath, newSockPath);
       assert.equal(legacyDaemon.isStopped, true, "0.2.2 daemon must have stepped aside cleanly");
 
-      // Clean up the newly forked 0.2.4 daemon
       const cleanClient = await connectUds(bootRes.socketPath);
       sendNdjson(cleanClient.socket, {
         type: "HELLO",
@@ -132,12 +130,22 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
       cleanClient.socket.end();
       await waitUntil(async () => !(await isPortOpen(p1)));
 
-      // 1b. Stubborn legacy socket that ignores nudge -> throws LegacyDaemonConflictError
+      // 1b. Stubborn / never-HELLO'd legacy daemon (0.2.2 semantics: ignores nudge when version is null) -> LegacyDaemonConflictError
       const p2 = await allocFreePort();
       const t2 = await allocFreePort();
       const legacyPath2 = getLegacyDaemonSocketPath(uid, p2, legacyBase);
-      const holder = net.createServer();
-      await new Promise<void>((r) => holder.listen(p2, "127.0.0.1", r));
+      const uninitLegacy = new RemoteProxyDaemon({
+        remoteProxyPort: p2,
+        tunnelPort: t2,
+        socketPath: legacyPath2,
+        idleTimeoutMs: 60_000,
+        pingIntervalMs: 0,
+      });
+      await uninitLegacy.start();
+      const stubbornHolder = net.createServer();
+      // Replace with raw stubborn holder so nudge truly receives no step-aside
+      await uninitLegacy.shutdown("swap-stubborn");
+      await new Promise<void>((r) => stubbornHolder.listen(p2, "127.0.0.1", r));
       const stubbornUds = net.createServer((s) => {
         s.on("data", () => {});
       });
@@ -156,7 +164,7 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
         );
       } finally {
         await new Promise<void>((r) => stubbornUds.close(() => r()));
-        await new Promise<void>((r) => holder.close(() => r()));
+        await new Promise<void>((r) => stubbornHolder.close(() => r()));
       }
 
       // 1c. Symlink at legacy path -> MUST be ignored / NOT nudged!
@@ -183,22 +191,114 @@ describe("v0.2.4 Suite 1 — Cross-version legacy daemon upgrade handover (H1 Op
               legacyBaseDir: legacyBase,
               handoverTimeoutMs: 350,
             }),
-          (err: unknown) =>
-            err instanceof Error && !(err instanceof LegacyDaemonConflictError),
+          (err: unknown) => err instanceof Error && !(err instanceof LegacyDaemonConflictError),
         );
         assert.equal(decoyConnections, 0, "Symlink at legacy path MUST NEVER be nudged or connected");
       } finally {
         await new Promise<void>((r) => decoySrv.close(() => r()));
         await new Promise<void>((r) => holder3.close(() => r()));
       }
+
+      // 1d. Regression (b): Dual windows A & B race while legacy socket exits in ~90ms AND winning worker takes ~350ms to listen
+      const p4 = await allocFreePort();
+      const t4 = await allocFreePort();
+      const legacyPath4 = getLegacyDaemonSocketPath(uid, p4, legacyBase);
+      const slowWorkerPath = join(legacyBase, "slow-takeover-worker.cjs");
+      writeFileSync(
+        slowWorkerPath,
+        `
+        const fs = require("node:fs");
+        const net = require("node:net");
+        let udsSrv = null;
+        let tcpSrv = null;
+        process.on("message", (msg, handle) => {
+          if (msg && msg.type === "TAKEOVER_SERVER") {
+            tcpSrv = handle;
+            setTimeout(() => {
+              try { fs.unlinkSync(msg.socketPath); } catch {}
+              udsSrv = net.createServer((s) => s.on("data", () => {}));
+              udsSrv.listen(msg.socketPath, () => {
+                process.send({ type: "TAKEOVER_ACK", pid: process.pid });
+                setTimeout(() => {
+                  try { udsSrv.close(); } catch {}
+                  try { tcpSrv.close(); } catch {}
+                  process.exit(0);
+                }, 400);
+              });
+            }, 350);
+          } else if (msg && msg.type === "TAKEOVER_COMPLETE") {
+            // handled after ACK timer
+          }
+        });
+        process.send({ type: "WORKER_READY_FOR_TAKEOVER" });
+        `,
+      );
+      const legTcp4 = net.createServer();
+      await new Promise<void>((r) => legTcp4.listen(p4, "127.0.0.1", r));
+      let exiting = false;
+      const legUds4 = net.createServer((s) => {
+        s.on("data", () => {
+          if (exiting) return;
+          exiting = true;
+          setTimeout(() => {
+            legUds4.close();
+            legTcp4.close();
+          }, 90);
+        });
+      });
+      await new Promise<void>((r) => legUds4.listen(legacyPath4, r));
+
+      const raceOpts = {
+        remoteProxyPort: p4,
+        tunnelPort: t4,
+        extensionVersion: "0.2.4",
+        legacyBaseDir: legacyBase,
+        workerScriptPath: slowWorkerPath,
+        handoverTimeoutMs: 3_000,
+      };
+      const [resA, resB] = await Promise.all([
+        ensureRemoteDaemon(raceOpts),
+        ensureRemoteDaemon(raceOpts),
+      ]);
+      const coldStarts = [resA.coldStart, resB.coldStart].filter(Boolean).length;
+      const warmJoins = [resA.coldStart, resB.coldStart].filter((c) => !c).length;
+      assert.equal(coldStarts, 1, "Exactly one window must win coldStart");
+      assert.equal(warmJoins, 1, "Sibling window must wait and succeed warm with zero LegacyDaemonConflictError");
+      await waitUntil(async () => !(await isPortOpen(p4)), 2_000);
+
+      // 1e. M5: Fresh daemon started with extensionVersion: "0.2.4" (zero prior HELLO) steps aside for "0.2.5"
+      const m5Sock = join(legacyBase, "m5-ver.sock");
+      const m5Daemon = new RemoteProxyDaemon({
+        remoteProxyPort: 0,
+        tunnelPort: 0,
+        socketPath: m5Sock,
+        extensionVersion: "0.2.4",
+        idleTimeoutMs: 60_000,
+        pingIntervalMs: 0,
+      });
+      await m5Daemon.start();
+      const shutdownP = new Promise<void>((r) => m5Daemon.once("shutdown", () => r()));
+      const upClient = await connectUds(m5Sock);
+      sendNdjson(upClient.socket, {
+        type: "HELLO",
+        windowId: "future-win",
+        pid: process.pid,
+        extensionVersion: "0.2.5",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      const sdMsg = await upClient.waitFor((m) => m.type === "SHUTTING_DOWN");
+      assert.equal(sdMsg.type, "SHUTTING_DOWN");
+      assert.equal(sdMsg.reason, "extension-upgrade");
+      await shutdownP;
+      upClient.socket.destroy();
     } finally {
       rmSync(legacyBase, { recursive: true, force: true });
     }
   });
 });
 
-describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active MuxStream (H2)", () => {
-  it("keeps Leader A, tunnelSession, and an active bidirectional MuxStream alive when port switch is rejected", async () => {
+describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves real MuxStream (H2 & L2)", () => {
+  it("keeps Leader A, activeMuxClient, and the single CONNECT mux-test.invalid:443 MuxStream echoing before & after rejection", async () => {
     const p1 = await allocFreePort();
     const t1 = await allocFreePort();
     const p2 = await allocFreePort();
@@ -206,6 +306,7 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
     const sockPath = getDaemonSocketPath(uid, p1);
 
     let activeMuxClient: MuxSession | null = null;
+    let muxStreamCount = 0;
     const echoServer = net.createServer((s) => s.pipe(s));
     await new Promise<void>((r) => echoServer.listen(0, "127.0.0.1", r));
     const echoAddr = echoServer.address();
@@ -221,6 +322,8 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
       {
         "antigravityTether.remoteProxyPort": p1,
         "antigravityTether.tunnelPort": t1,
+        "antigravityTether.routingMode": "domain",
+        "antigravityTether.proxyDomains": ["mux-test.invalid"],
         "antigravityTether.autoConfigureHttpProxy": false,
       },
       {
@@ -236,6 +339,7 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
             mux.on("error", () => {});
             await mux.authenticateClient(tokenFromHex(payload.tokenHex), 2_000);
             mux.on("stream", (stream, _target, accept) => {
+              muxStreamCount += 1;
               accept();
               const up = net.connect(echoPort, "127.0.0.1");
               up.on("error", () => stream.destroy());
@@ -244,23 +348,7 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
             });
             activeMuxClient = mux;
             tunnelConnectResolve();
-            return {
-              ok: true,
-              status: {
-                state: "connected",
-                localProxy: { host: "127.0.0.1", port: 7890, type: "http" },
-                tunnelEndpoint: null,
-                rttMs: 1,
-                activeStreams: 0,
-                totalStreams: 0,
-                bytesUp: 0,
-                bytesDown: 0,
-                connectedAt: Date.now(),
-                reconnectAttempt: 0,
-                lastError: null,
-                pid: null,
-              },
-            };
+            return { ok: true, status: makeConnectedLocalStatus() };
           },
         },
       },
@@ -286,13 +374,16 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
       const bWelcome = await winB.waitFor((m) => m.type === "WELCOME");
       assert.equal(bWelcome.type, "WELCOME");
       assert.equal(bWelcome.role, "standby");
+      const leaderId = bWelcome.status.leaderWindowId;
+      assert.ok(leaderId && leaderId !== "standby-B");
 
-      // Open an active CONNECT stream through Leader A's proxy -> MuxSession -> echoServer
+      // L2: Route through domain rule -> real MuxSession -> single MuxStream -> echoServer
       const proxySock = net.connect(p1, "127.0.0.1");
       await new Promise<void>((r) => proxySock.once("connect", r));
-      proxySock.write(`CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: 127.0.0.1:${echoPort}\r\n\r\n`);
+      proxySock.write("CONNECT mux-test.invalid:443 HTTP/1.1\r\nHost: mux-test.invalid:443\r\n\r\n");
       const connResp = await new Promise<string>((r) => proxySock.once("data", (d) => r(d.toString("latin1"))));
       assert.ok(connResp.includes("200 Connection Established"));
+      assert.equal(muxStreamCount, 1, "L2: CONNECT mux-test.invalid:443 must open exactly 1 real MuxStream");
 
       const roundTrip = (text: string): Promise<string> =>
         new Promise((r, rej) => {
@@ -322,20 +413,27 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
         /another window|另一窗口/i,
       );
 
-      // Existing MuxStream MUST keep echoing cleanly AFTER rejection, and settings rolled back to p1!
+      // L2 assertions: SAME single MuxStream echoes cleanly AFTER rejection, activeMuxClient stays open, Leader unchanged!
+      assert.equal(muxStreamCount, 1, "L2: must remain the SAME single MuxStream");
+      assert.equal((activeMuxClient as MuxSession).isClosed, false, "L2: activeMuxClient must stay open");
       assert.equal(await roundTrip("after-rejected-switch"), "after-rejected-switch");
       assert.equal(envA.globalCfg["antigravityTether.remoteProxyPort"], p1);
       assert.equal(await isPortOpen(p1), true);
       assert.equal(await isPortOpen(p2), false);
+
+      sendNdjson(winB.socket, { type: "GET_STATUS", requestId: "chk-leader" });
+      const st = await winB.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "chk-leader");
+      assert.equal(st.type, "STATUS_UPDATE");
+      assert.equal(st.status.leaderWindowId, leaderId, "L2: Leader must remain Window A");
 
       proxySock.destroy();
       winB.socket.destroy();
       await waitUntil(async () => {
         const probe = await connectUds(sockPath);
         sendNdjson(probe.socket, { type: "GET_STATUS", requestId: "s" });
-        const st = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "s");
+        const snap = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "s");
         probe.socket.destroy();
-        return st.type === "STATUS_UPDATE" && st.status.connectedWindows === 1;
+        return snap.type === "STATUS_UPDATE" && snap.status.connectedWindows === 1;
       });
       await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
       await waitUntil(async () => !(await isPortOpen(p1)));
@@ -348,8 +446,8 @@ describe("v0.2.4 Suite 2 — Multi-window port-switch rejection preserves active
   });
 });
 
-describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3)", () => {
-  it("never mutates Window A's routingMode, proxyAgentTerminal, window count, or Leader on mismatched HELLO", async () => {
+describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3) & self-recovery (H1)", () => {
+  it("never mutates Window A state on mismatched HELLO, and lets Window B self-recover via Panel AND IDE Settings", async () => {
     const dir = mkdtempSync(join(tmpdir(), "at-v024-h3-"));
     const sockPath = join(dir, "h3.sock");
     const daemon = new RemoteProxyDaemon({
@@ -376,7 +474,6 @@ describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3)", () => {
       assert.equal(wA.type, "WELCOME");
       assert.equal(wA.role, "leader");
 
-      // Window B sends mismatched expectedTunnelPort WITH conflicting routingMode & proxyAgentTerminal!
       const winB = await connectUds(sockPath);
       sendNdjson(winB.socket, {
         type: "HELLO",
@@ -394,35 +491,96 @@ describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3)", () => {
       assert.equal(wB.tunnelPort, daemon.tunnelPort);
       winB.socket.destroy();
 
-      // Confirm ZERO state pollution on Window A's daemon!
       const snap = daemon.getStatusSnapshot();
-      assert.equal(snap.connectedWindows, 1, "Mismatched Window B must NOT be registered");
-      assert.equal(snap.routingMode, "auto", "Mismatched Window B must NOT merge routingMode");
-      assert.equal(snap.proxyAgentTerminal, false, "Mismatched Window B must NOT merge proxyAgentTerminal");
-      assert.equal(snap.leaderWindowId, "win-A", "Leader must remain win-A");
-
+      assert.equal(snap.connectedWindows, 1);
+      assert.equal(snap.routingMode, "auto");
+      assert.equal(snap.proxyAgentTerminal, false);
+      assert.equal(snap.leaderWindowId, "win-A");
       winA.socket.destroy();
     } finally {
       await daemon.shutdown("cleanup");
       rmSync(dir, { recursive: true, force: true });
     }
+
+    // Regression (a): Conflict self-recovery via Panel AND separately via IDE Settings!
+    for (const recoveryPath of ["panel", "settings"] as const) {
+      const p1 = await allocFreePort();
+      const tA = await allocFreePort();
+      const tB = await allocFreePort();
+      const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+      const managedSock = getDaemonSocketPath(uid, p1);
+      const envA = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": tA,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      const envB = createRemoteExtensionHarness({
+        "antigravityTether.remoteProxyPort": p1,
+        "antigravityTether.tunnelPort": tB,
+        "antigravityTether.autoConfigureHttpProxy": false,
+      });
+      try {
+        envA.activate();
+        assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1), true);
+        envB.activate();
+        assert.equal(
+          await waitUntil(() => envB.warnings.some((w) => /port conflict|端口冲突/i.test(w))),
+          true,
+          `(${recoveryPath}) Window B must hit port conflict warning`,
+        );
+
+        if (recoveryPath === "panel") {
+          envB.commands.get("antigravityTether.openPanel")?.();
+          const bridge = envB.getPanelBridge();
+          assert.ok(bridge);
+          await bridge.onSaveRemoteSettings({
+            remoteProxyPort: p1,
+            tunnelPort: tA,
+            remoteIdleTimeoutMinutes: 15,
+            bootQueueTimeoutMs: 12_000,
+            autoConfigureHttpProxy: false,
+          });
+        } else {
+          envB.globalCfg["antigravityTether.tunnelPort"] = tA;
+          envB.fireConfigChange();
+        }
+
+        assert.equal(
+          await waitUntil(async () => {
+            const probe = await connectUds(managedSock);
+            sendNdjson(probe.socket, { type: "GET_STATUS", requestId: "chk" });
+            const st = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "chk");
+            probe.socket.destroy();
+            return st.type === "STATUS_UPDATE" && st.status.connectedWindows === 2;
+          }, 4_000),
+          true,
+          `(${recoveryPath}) Window B must self-recover as Standby (connectedWindows === 2)`,
+        );
+        assert.equal(envB.globalCfg["antigravityTether.tunnelPort"], tA);
+
+        envB.deactivate();
+        await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
+      } finally {
+        envB.cleanup();
+        envA.cleanup();
+      }
+    }
   });
 });
 
-describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3, M5)", () => {
-  it("verifies shared mergeNoProxyEntries, M3a/M3b noProxy ownership, M2 partial rollback, and M5 offline tunnelPort retirement", async () => {
-    // Shared mergeNoProxyEntries unit check
+describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3, M5, L1)", () => {
+  it("verifies mergeNoProxyEntries, M3 ownership, concurrent rollback preservation, M2 partial rollback, and M5 offline retirement", async () => {
     assert.deepEqual(mergeNoProxyEntries(["Localhost", "corp.internal", "localhost"], ["localhost", "127.0.0.1"]), {
       merged: ["Localhost", "corp.internal", "127.0.0.1"],
       added: ["127.0.0.1"],
     });
-    assert.equal(mergeNoProxy("corp.internal", ["localhost", "CORP.INTERNAL"]), "corp.internal,localhost");
 
-    // --- M3a: concurrent corp.internal insertion during globalState.update() before httpCfg.update("noProxy") ---
+    // --- M3a / (d): concurrent ["LOCALHOST", "corp.internal"] during globalState.update -> cleanup preserves BOTH ---
     {
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
-      let injectedCorp = false;
+      let injected = false;
       const env = createRemoteExtensionHarness(
         {
           "antigravityTether.remoteProxyPort": p1,
@@ -432,10 +590,10 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         {
           hooks: {
             onStateUpdate: (_k, v) => {
-              const rec = v as { noProxy?: { addedEntries?: string[] } } | undefined;
-              if (!injectedCorp && rec?.noProxy?.addedEntries && rec.noProxy.addedEntries.length > 0) {
-                injectedCorp = true;
-                env.globalCfg["http.noProxy"] = ["corp.internal"];
+              const rec = v as { noProxy?: { pendingAddedEntries?: string[] } } | undefined;
+              if (!injected && rec?.noProxy?.pendingAddedEntries && rec.noProxy.pendingAddedEntries.length > 0) {
+                injected = true;
+                env.globalCfg["http.noProxy"] = ["LOCALHOST", "corp.internal"];
               }
             },
           },
@@ -444,22 +602,24 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       try {
         env.activate();
         assert.equal(await waitUntil(() => Array.isArray(env.globalCfg["http.noProxy"])), true);
-        assert.equal(injectedCorp, true);
-        const noProxy = env.globalCfg["http.noProxy"] as string[];
-        assert.ok(noProxy.includes("corp.internal"), "M3a: concurrent corp.internal must be preserved");
-        assert.ok(noProxy.includes("localhost"), "M3a: default localhost must also be merged");
+        assert.equal(injected, true);
         await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.deepEqual(
+          env.globalCfg["http.noProxy"],
+          ["LOCALHOST", "corp.internal"],
+          "M3a: concurrent LOCALHOST and corp.internal must BOTH be preserved on cleanup",
+        );
         await waitUntil(async () => !(await isPortOpen(p1)));
       } finally {
         env.cleanup();
       }
     }
 
-    // --- M3b: failed http.proxy write (before noProxy touched) + user sets ["localhost", "corp.internal"] -> cleanup preserves "localhost" ---
+    // --- M3b / (d): http.noProxy write throws -> user later adds ["localhost", "corp.internal"] -> cleanup preserves BOTH ---
     {
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
-      let failProxy = true;
+      let failNoProxy = true;
       const env = createRemoteExtensionHarness(
         {
           "antigravityTether.remoteProxyPort": p1,
@@ -469,9 +629,9 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         {
           hooks: {
             onConfigUpdate: (full) => {
-              if (failProxy && full === "http.proxy") {
-                failProxy = false;
-                throw new Error("sim-proxy-fail-before-noproxy");
+              if (failNoProxy && full === "http.noProxy") {
+                failNoProxy = false;
+                throw new Error("sim-noproxy-write-fail");
               }
             },
           },
@@ -479,15 +639,14 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       );
       try {
         env.activate();
-        assert.equal(await waitUntil(() => !failProxy && isPortOpen(p1)), true);
+        assert.equal(await waitUntil(() => !failNoProxy && isPortOpen(p1)), true);
         await new Promise((r) => setTimeout(r, 80));
-        // User manually configures http.noProxy while Tether never touched it
         env.globalCfg["http.noProxy"] = ["localhost", "corp.internal"];
         await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
         assert.deepEqual(
           env.globalCfg["http.noProxy"],
           ["localhost", "corp.internal"],
-          "M3b: cleanup must NOT delete user's localhost when addedEntries is empty",
+          "M3b: failed noProxy write must clear pendingAddedEntries so user's localhost & corp.internal survive cleanup",
         );
         await waitUntil(async () => !(await isPortOpen(p1)));
       } finally {
@@ -495,68 +654,106 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       }
     }
 
-    // --- M2: start with autoConfigureHttpProxy: false, switch to p2/t2 + autoConfigureHttpProxy: true
-    // -> http.proxy write for p2 fails -> rollback fails on autoConfigureHttpProxy: false -> BOTH p1 & t1 STILL roll back! ---
+    // --- M2 + (d): concurrent edit remoteIdleTimeoutMinutes = 39 during failed port switch is preserved on rollback;
+    //     writeChangedRemoteSettings write failure + rollback failure surfaces structured failedKeys! ---
     {
-      const p1b = await allocFreePort();
-      const t1b = await allocFreePort();
-      const p2b = await allocFreePort();
-      const t2b = await allocFreePort();
-      let failP2b = false;
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const p2 = await allocFreePort();
+      const t2 = await allocFreePort();
+      let failP2 = false;
       let failAutoRb = false;
-      const env2 = createRemoteExtensionHarness(
+      let failIdleRb = false;
+      let failSecondWrite = false;
+      let injectedConcurrentIdle = false;
+      const env = createRemoteExtensionHarness(
         {
-          "antigravityTether.remoteProxyPort": p1b,
-          "antigravityTether.tunnelPort": t1b,
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
           "antigravityTether.autoConfigureHttpProxy": false,
         },
         {
           hooks: {
-            onConfigUpdate: (full, val) => {
-              if (failP2b && full === "http.proxy" && val === `http://127.0.0.1:${p2b}`) {
-                failP2b = false;
-                throw new Error("sim-p2b-proxy-fail");
+            onConfigUpdate: (full, val, cfg) => {
+              if (failP2 && full === "http.proxy" && val === `http://127.0.0.1:${p2}`) {
+                failP2 = false;
+                if (!injectedConcurrentIdle) {
+                  injectedConcurrentIdle = true;
+                  cfg["antigravityTether.remoteIdleTimeoutMinutes"] = 39;
+                }
+                throw new Error("sim-p2-proxy-fail");
               }
-              if (
-                failAutoRb &&
-                full === "antigravityTether.autoConfigureHttpProxy" &&
-                val === false
-              ) {
+              if (failAutoRb && full === "antigravityTether.autoConfigureHttpProxy" && val === false) {
                 failAutoRb = false;
                 throw new Error("sim-auto-rb-fail");
+              }
+              if (failSecondWrite && full === "antigravityTether.autoConfigureHttpProxy" && val === true) {
+                failSecondWrite = false;
+                throw new Error("sim-second-write-fail");
+              }
+              if (failIdleRb && full === "antigravityTether.remoteIdleTimeoutMinutes" && val === undefined) {
+                failIdleRb = false;
+                throw new Error("sim-idle-rb-fail");
               }
             },
           },
         },
       );
       try {
-        env2.activate();
-        assert.equal(await waitUntil(() => isPortOpen(p1b)), true);
-        env2.commands.get("antigravityTether.openPanel")?.();
-        const bridge = env2.getPanelBridge();
+        env.activate();
+        assert.equal(await waitUntil(() => isPortOpen(p1)), true);
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
         assert.ok(bridge);
 
-        failP2b = true;
+        // Concurrent remoteIdleTimeoutMinutes = 39 preserved on failed port switch rollback!
+        failP2 = true;
         failAutoRb = true;
         await assert.rejects(
           () =>
             bridge.onSaveRemoteSettings({
-              remoteProxyPort: p2b,
-              tunnelPort: t2b,
-              remoteIdleTimeoutMinutes: 15,
+              remoteProxyPort: p2,
+              tunnelPort: t2,
+              remoteIdleTimeoutMinutes: 22,
               bootQueueTimeoutMs: 12_000,
               autoConfigureHttpProxy: true,
             }),
           /partial settings rollback failed for: autoConfigureHttpProxy/,
         );
-        assert.equal(env2.globalCfg["antigravityTether.remoteProxyPort"], p1b, "M2: remoteProxyPort must STILL roll back");
-        assert.equal(env2.globalCfg["antigravityTether.tunnelPort"], t1b, "M2: tunnelPort must STILL roll back");
-        assert.equal(await waitUntil(() => isPortOpen(p1b)), true);
-        assert.equal(await waitUntil(async () => !(await isPortOpen(p2b))), true);
-        await (env2.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
-        await waitUntil(async () => !(await isPortOpen(p1b)));
+        assert.equal(env.globalCfg["antigravityTether.remoteProxyPort"], p1);
+        assert.equal(env.globalCfg["antigravityTether.tunnelPort"], t1);
+        assert.equal(
+          env.globalCfg["antigravityTether.remoteIdleTimeoutMinutes"],
+          39,
+          "M3: rollback must skip keys concurrently edited to 39 (!== writtenValue 22)",
+        );
+        assert.equal(await waitUntil(() => isPortOpen(p1)), true);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p2))), true);
+
+        // L1: writeChangedRemoteSettings write failure + rollback failure surfaces SettingsRollbackError with failedKeys
+        delete env.globalCfg["antigravityTether.remoteIdleTimeoutMinutes"];
+        env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
+        failSecondWrite = true;
+        failIdleRb = true;
+        await assert.rejects(
+          () =>
+            bridge.onSaveRemoteSettings({
+              remoteProxyPort: p1,
+              tunnelPort: t1,
+              remoteIdleTimeoutMinutes: 25,
+              bootQueueTimeoutMs: 12_000,
+              autoConfigureHttpProxy: true,
+            }),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.name === "SettingsRollbackError" &&
+            /partial settings rollback failed for: remoteIdleTimeoutMinutes/.test(err.message),
+        );
+
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(p1)));
       } finally {
-        env2.cleanup();
+        env.cleanup();
       }
     }
 
@@ -586,7 +783,6 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         const savedAttrsBefore = env1.globalCfg["remote.portsAttributes"] as Record<string, unknown>;
         env1.deactivate();
 
-        // Instance 2 starts offline-edited to t2 with persisted globalState & remote.portsAttributes from env1
         const env2 = createRemoteExtensionHarness(
           {
             "antigravityTether.remoteProxyPort": p1,
@@ -618,7 +814,7 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
   });
 });
 
-describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdown (M1)", () => {
+describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1), uncertain shutdown (M1), and 100x stability (c)", () => {
   it("L1: manual reconnectTunnel (CLAIM_LEADER) invokes asExternalUri exactly once", async () => {
     const p1 = await allocFreePort();
     const t1 = await allocFreePort();
@@ -646,7 +842,7 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
     }
   });
 
-  it("M1: IPC timeout, ERROR reply, and disconnected socket during port switch abort without touching http.proxy or launching p2", async () => {
+  it("M1 + (c): 100 consecutive rejected port switches leak zero close listeners; timeout/ERROR/disconnected abort cleanly", async () => {
     const p1 = await allocFreePort();
     const t1 = await allocFreePort();
     const p2 = await allocFreePort();
@@ -666,16 +862,89 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
       "antigravityTether.autoConfigureHttpProxy": true,
     });
     const origWrite = net.Socket.prototype.write;
+    const origCreateConn = net.createConnection;
+    let capturedUdsSock: net.Socket | null = null;
     try {
       let interceptMode: "none" | "timeout" | "error" = "none";
       await realDaemon.start();
 
+      net.createConnection = ((...args: unknown[]): net.Socket => {
+        const s = (origCreateConn as (...a: unknown[]) => net.Socket)(...args);
+        if (typeof args[0] === "string" && args[0] === managedSock) {
+          capturedUdsSock = s;
+        }
+        return s;
+      }) as typeof net.createConnection;
+
       env.activate();
       assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
+      net.createConnection = origCreateConn;
+      assert.ok(capturedUdsSock);
+
       env.commands.get("antigravityTether.openPanel")?.();
       const bridge = env.getPanelBridge();
       assert.ok(bridge);
 
+      // Register Standby B so port switches are rejected deterministically
+      const winB = await connectUds(managedSock);
+      sendNdjson(winB.socket, {
+        type: "HELLO",
+        windowId: "standby-100",
+        pid: process.pid,
+        expectedProxyPort: p1,
+        expectedTunnelPort: t1,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      await winB.waitFor((m) => m.type === "WELCOME");
+
+      // Send a mismatched HELLO with panel open (M4: must NOT register window or leak statsSubscribed)
+      const mismatchSock = await connectUds(managedSock);
+      sendNdjson(mismatchSock.socket, {
+        type: "HELLO",
+        windowId: "mismatch-panel",
+        pid: process.pid,
+        expectedProxyPort: p1,
+        expectedTunnelPort: t1 + 9,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      await mismatchSock.waitFor((m) => m.type === "WELCOME");
+      sendNdjson(mismatchSock.socket, { type: "SUBSCRIBE_STATS", windowId: "mismatch-panel", enabled: true });
+      mismatchSock.socket.destroy();
+      assert.equal(realDaemon.getStatusSnapshot().connectedWindows, 2, "Mismatched HELLO must not register window");
+
+      const baselineCloseListeners = (capturedUdsSock as net.Socket).listenerCount("close");
+      let warningsCount = 0;
+      const onWarn = (): void => {
+        warningsCount += 1;
+      };
+      process.on("warning", onWarn);
+      try {
+        for (let i = 0; i < 100; i += 1) {
+          await assert.rejects(
+            () =>
+              bridge.onSaveRemoteSettings({
+                remoteProxyPort: p2,
+                tunnelPort: t1,
+                remoteIdleTimeoutMinutes: 15,
+                bootQueueTimeoutMs: 12_000,
+                autoConfigureHttpProxy: true,
+              }),
+            /another window|另一窗口/i,
+          );
+        }
+      } finally {
+        process.off("warning", onWarn);
+      }
+      assert.equal(
+        (capturedUdsSock as net.Socket).listenerCount("close"),
+        baselineCloseListeners,
+        "M1: 100 rejected port switches must leave socket close listener count completely flat",
+      );
+      assert.equal(warningsCount, 0, "M1: zero MaxListenersExceededWarning expected");
+      winB.socket.destroy();
+      await waitUntil(() => realDaemon.getStatusSnapshot().connectedWindows === 1);
+
+      // Now verify timeout, ERROR reply, and disconnected socket -> uncertain
       net.Socket.prototype.write = function (this: net.Socket, chunk: unknown, ...rest: unknown[]): boolean {
         if (
           interceptMode !== "none" &&
@@ -706,7 +975,6 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
       };
 
       try {
-        // 1. IPC timeout -> uncertain -> aborts without touching http.proxy or launching p2!
         interceptMode = "timeout";
         await assert.rejects(
           () =>
@@ -722,7 +990,6 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
         assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`);
         assert.equal(await isPortOpen(p2), false);
 
-        // 2. ERROR reply -> uncertain -> aborts without touching http.proxy or launching p2!
         interceptMode = "error";
         await assert.rejects(
           () =>
@@ -742,7 +1009,7 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
         interceptMode = "none";
       }
 
-      // 3. Disconnected socket -> uncertain -> aborts without touching http.proxy or launching p2!
+      // Established session whose UDS unexpectedly dropped -> STILL protects with "uncertain" rollback!
       await realDaemon.shutdown("drop-for-m1");
       await new Promise((r) => setTimeout(r, 80));
       await assert.rejects(
@@ -757,8 +1024,10 @@ describe("v0.2.4 Suite 5 — Single-execution lifecycle (L1) & uncertain shutdow
         /Could not confirm|无法确认/i,
       );
       assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`);
+      assert.equal(env.globalCfg["antigravityTether.remoteProxyPort"], p1);
       assert.equal(await isPortOpen(p2), false);
     } finally {
+      net.createConnection = origCreateConn;
       net.Socket.prototype.write = origWrite;
       await realDaemon.shutdown("cleanup");
       env.cleanup();

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -12,7 +11,7 @@ import {
 } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { ensureRemoteDaemon, probeDaemonSocket } from "../packages/remote/src/early-bind.ts";
 import { DaemonLogger } from "../packages/remote/src/worker/logger.ts";
@@ -28,6 +27,12 @@ import {
   validateSecureSocketPath,
   type DaemonToRemoteExtMessage,
 } from "../packages/shared/src/index.ts";
+import {
+  allocFreePort,
+  createRemoteExtensionHarness,
+  isPortOpen,
+  waitUntil,
+} from "./helpers/remote-ext-harness.ts";
 
 function connectUds(socketPath: string): Promise<{
   socket: net.Socket;
@@ -82,7 +87,6 @@ describe("v0.2.3 Finding #1 & Blind Spot 4 — private 0700 runtime dir & UDS id
 
     const root = mkdtempSync(join(tmpdir(), "at-v023-sec-"));
     try {
-      // Creates missing dir with 0700 and tightens loose 0755 -> 0700
       const createdDir = join(root, "rt-new");
       ensurePrivateRuntimeDir(createdDir, uid);
       assert.equal(statSync(createdDir).mode & 0o777, 0o700);
@@ -90,7 +94,6 @@ describe("v0.2.3 Finding #1 & Blind Spot 4 — private 0700 runtime dir & UDS id
       ensurePrivateRuntimeDir(createdDir, uid);
       assert.equal(statSync(createdDir).mode & 0o777, 0o700);
 
-      // Rejects symlinked dir, dangling symlink, regular file, and foreign UID
       const realTarget = join(root, "real-dir");
       ensurePrivateRuntimeDir(realTarget, uid);
       const linkDir = join(root, "link-dir");
@@ -107,7 +110,6 @@ describe("v0.2.3 Finding #1 & Blind Spot 4 — private 0700 runtime dir & UDS id
 
       assert.throws(() => ensurePrivateRuntimeDir(createdDir, uid + 1), /foreign uid/i);
 
-      // validateSecureSocketPath: rejects shared /tmp, loose 0777 parent, symlink parent, symlink socket, regular file, foreign UID
       assert.throws(() => validateSecureSocketPath("/tmp/shared.sock", uid), /foreign uid|insecure/i);
 
       const looseDir = join(root, "loose");
@@ -125,12 +127,10 @@ describe("v0.2.3 Finding #1 & Blind Spot 4 — private 0700 runtime dir & UDS id
       writeFileSync(regSock, "fake");
       assert.throws(() => validateSecureSocketPath(regSock, uid), /non-socket/i);
 
-      // ensureRemoteDaemon & probeDaemonSocket refuse symlink socket without unlinking it!
       await assert.rejects(() => probeDaemonSocket(symSock, 100), /symlink/i);
       assert.equal(existsSync(symSock) || true, true);
       await assert.rejects(() => ensureRemoteDaemon({ socketPath: symSock, remoteProxyPort: 0, tunnelPort: 0 }), /symlink/i);
 
-      // Real UDS socket passes validation and rejects foreign UID
       const realSockPath = join(createdDir, "real.sock");
       const srv = net.createServer();
       await new Promise<void>((res, rej) => {
@@ -185,7 +185,6 @@ describe("v0.2.3 Finding #3 & Blind Spot 3 — atomic sole-window SHUTDOWN barri
       });
       await winB.waitFor((m) => m.type === "WELCOME");
 
-      // Deterministic barrier: BOTH windows are registered; Window A requests sole-window SHUTDOWN -> MUST be rejected!
       sendNdjson(winA.socket, {
         type: "SHUTDOWN",
         requestId: "sole-1",
@@ -199,20 +198,17 @@ describe("v0.2.3 Finding #3 & Blind Spot 3 — atomic sole-window SHUTDOWN barri
       assert.equal(res1.reason, "other-windows-active");
       assert.equal(daemon.isStopped, false);
 
-      // Daemon still serves Window B
       sendNdjson(winB.socket, { type: "GET_STATUS", requestId: "b-alive" });
       const bStatus = await winB.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "b-alive");
       assert.equal(bStatus.type, "STATUS_UPDATE");
       assert.equal(bStatus.status.connectedWindows, 2);
 
-      // Disconnect Window B, then wait until daemon sees connectedWindows === 1
       winB.socket.destroy();
       for (let i = 0; i < 40 && daemon.getStatusSnapshot().connectedWindows !== 1; i += 1) {
         await new Promise((r) => setTimeout(r, 10));
       }
       assert.equal(daemon.getStatusSnapshot().connectedWindows, 1);
 
-      // Now Window A's sole-window SHUTDOWN MUST be accepted!
       const shutdownDone = new Promise<void>((res) => daemon.once("shutdown", () => res()));
       sendNdjson(winA.socket, {
         type: "SHUTDOWN",
@@ -256,12 +252,9 @@ describe("v0.2.3 Finding #8 — oversized log entry drops itself without evictin
         },
       });
 
-      // Queue two small entries (total well under 200B)
       logger.debug("KEEP-DBG");
       logger.info("KEEP-INFO");
-      // Wait 1 tick so first entry enters in-flight, or keep both queued
       const beforeDrop = logger.getHealthInfo().droppedCount;
-      // Push single oversized entry (> 200B) -> MUST drop itself without evicting KEEP-DBG / KEEP-INFO!
       logger.error("BIG-" + "Z".repeat(250));
       const afterDrop = logger.getHealthInfo().droppedCount;
       assert.equal(afterDrop, beforeDrop + 1, "Oversized entry must increment droppedCount by 1");
@@ -278,243 +271,116 @@ describe("v0.2.3 Finding #8 — oversized log entry drops itself without evictin
   });
 });
 
-describe("v0.2.3 Findings #2, #4, #5, #6, #7 & #9 — bundled remote/dist/extension.js harness", () => {
+describe("v0.2.3 Findings #2, #4, #5, #6, #7 & #9 — shared remote-ext-harness", () => {
   it("verifies full #2, #4, #5, #6, #7 (sole & multi-window WELCOME mismatch), #9, and Convergence #2", async () => {
-    const extBundlePath = resolve("packages/remote/dist/extension.js");
-    const harnessScript = `
-      const Module = require("node:module");
-      const assert = require("node:assert/strict");
-      const net = require("node:net");
-      const fs = require("node:fs");
-      const os = require("node:os");
-      const path = require("node:path");
+    // --- Sub-scenario 1: #6, Convergence #2, #9, and full #2 failure sequence ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const p2 = await allocFreePort();
+      let httpProxyWrites = 0;
+      let failP2ProxyWrite = false;
+      let p2ProxyWriteFailed = false;
+      let injectPort5000OnPortsAttrRead = false;
 
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "at-v023-ext-"));
-      const allocPort = async () => {
-        const s = net.createServer();
-        await new Promise((r) => s.listen(0, "127.0.0.1", r));
-        const p = s.address().port;
-        await new Promise((r) => s.close(r));
-        return p;
-      };
-      const isPortOpen = (port) => new Promise((res) => {
-        const s = net.connect(port, "127.0.0.1");
-        s.once("connect", () => { s.destroy(); res(true); });
-        s.once("error", () => res(false));
-      });
-      const waitUntil = async (fn, ms = 4000) => {
-        const deadline = Date.now() + ms;
-        while (Date.now() < deadline) {
-          if (await fn()) return true;
-          await new Promise((r) => setTimeout(r, 30));
-        }
-        return false;
-      };
-
-      const makeEnv = (initialCfg, initialState = [], hooks = {}) => {
-        const globalCfg = { ...initialCfg };
-        const globalStateMap = new Map(initialState);
-        const commands = new Map();
-        const cfgListeners = [];
-        const connectTunnelCalls = [];
-        const warnings = [];
-        const errors = [];
-        let panelBridge = null;
-
-        const mockVscode = {
-          env: {
-            remoteName: "ssh-remote",
-            language: "en",
-            appRoot: tmpDir,
-            asExternalUri: async (u) => u,
-          },
-          Uri: { parse: (s) => ({ toString: () => s }) },
-          ConfigurationTarget: { Global: 1 },
-          window: {
-            createOutputChannel: () => ({ info() {}, warn() {}, error() {}, debug() {}, show() {}, dispose() {} }),
-            showWarningMessage: async (m) => { warnings.push(String(m)); return "Disable & Clean Up"; },
-            showErrorMessage: async (m) => { errors.push(String(m)); return undefined; },
-            showInformationMessage: async () => undefined,
-            showQuickPick: async () => undefined,
-          },
-          commands: {
-            registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; },
-            executeCommand: async (id, arg) => {
-              if (id === "antigravityTether.internal.local.connectTunnel") {
-                connectTunnelCalls.push(arg);
-                return { ok: true, status: { state: "connected", localProxy: { host: "127.0.0.1", port: 7890, type: "http" }, tunnelEndpoint: null, rttMs: 1, activeStreams: 0, totalStreams: 0, bytesUp: 0, bytesDown: 0, connectedAt: Date.now(), reconnectAttempt: 0, lastError: null, pid: null } };
-              }
-              if (commands.has(id)) return commands.get(id)(arg);
-              return undefined;
-            },
-          },
-          workspace: {
-            getConfiguration: (section) => ({
-              get: (k, def) => (section + "." + k) in globalCfg ? globalCfg[section + "." + k] : def,
-              inspect: (k) => {
-                const full = section + "." + k;
-                if (hooks.onInspect) hooks.onInspect(full, globalCfg);
-                return { globalValue: globalCfg[full] };
-              },
-              update: async (k, val) => {
-                const full = section + "." + k;
-                if (hooks.onConfigUpdate) await hooks.onConfigUpdate(full, val, globalCfg);
-                if (val === undefined) delete globalCfg[full];
-                else globalCfg[full] = val;
-                for (const cb of cfgListeners) cb({ affectsConfiguration: (s) => full.startsWith(s) });
-              },
-            }),
-            onDidChangeConfiguration: (cb) => { cfgListeners.push(cb); return { dispose() {} }; },
-          },
-        };
-
-        const ctx = {
-          extensionPath: tmpDir,
-          extension: { packageJSON: { version: "0.2.3" } },
-          subscriptions: [],
-          globalState: {
-            get: (k) => globalStateMap.get(k),
-            update: async (k, v) => {
-              if (v === undefined) globalStateMap.delete(k);
-              else globalStateMap.set(k, v);
-            },
-          },
-        };
-        const fireConfig = () => {
-          for (const cb of cfgListeners) cb({ affectsConfiguration: (s) => s === "antigravityTether" });
-        };
-        return {
-          globalCfg,
-          globalStateMap,
-          commands,
-          connectTunnelCalls,
-          warnings,
-          errors,
-          mockVscode,
-          ctx,
-          fireConfig,
-          setPanelBridge: (b) => { panelBridge = b; },
-          getPanelBridge: () => panelBridge,
-        };
-      };
-
-      const origLoad = Module._load;
-      let activeMock = null;
-      let activePanelHook = null;
-      Module._load = function (request) {
-        if (request === "vscode") return activeMock;
-        if (request === "./panel.js" && activePanelHook) {
-          return {
-            createTetherPanel: (bridge) => {
-              activePanelHook(bridge);
-              return { reveal() {}, postState() {}, dispose() {} };
-            },
-          };
-        }
-        return origLoad.apply(this, arguments);
-      };
-      const loadFreshExt = () => {
-        delete require.cache[require.resolve(${JSON.stringify(extBundlePath)})];
-        return require(${JSON.stringify(extBundlePath)});
-      };
-
-      const run = async () => {
-        const keepAlive = setTimeout(() => {}, 25_000);
-
-        // --- Sub-scenario 1: #6, Convergence #2, #9, and full #2 failure sequence ---
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          const p2 = await allocPort();
-          let httpProxyWrites = 0;
-          let failP2ProxyWrite = false;
-          let p2ProxyWriteFailed = false;
-          let injectPort5000OnPortsAttrRead = false;
-
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": true,
-            "antigravityTether.proxyAgentTerminal": false,
-            "antigravityTether.routingMode": "auto",
-            "antigravityTether.logLevel": "info",
-          }, [], {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+          "antigravityTether.proxyAgentTerminal": false,
+          "antigravityTether.routingMode": "auto",
+          "antigravityTether.logLevel": "info",
+        },
+        {
+          version: "0.2.3",
+          hooks: {
             onInspect: (full, cfg) => {
               if (injectPort5000OnPortsAttrRead && full === "remote.portsAttributes") {
                 injectPort5000OnPortsAttrRead = false;
-                cfg["remote.portsAttributes"] = { ...(cfg["remote.portsAttributes"] || {}), "5000": { label: "App" } };
+                const existing = (cfg["remote.portsAttributes"] ?? {}) as Record<string, unknown>;
+                cfg["remote.portsAttributes"] = { ...existing, "5000": { label: "App" } };
               }
             },
-            onConfigUpdate: async (full, val) => {
+            onConfigUpdate: (full, val) => {
               if (full === "http.proxy") {
                 httpProxyWrites += 1;
-                if (failP2ProxyWrite && val === "http://127.0.0.1:" + p2) {
+                if (failP2ProxyWrite && val === `http://127.0.0.1:${p2}`) {
                   failP2ProxyWrite = false;
                   p2ProxyWriteFailed = true;
                   throw new Error("injected-p2-proxy-write-fail");
                 }
               }
             },
-          });
-          activeMock = env.mockVscode;
-          const ext = loadFreshExt();
-          // #6: inject concurrent port 5000 addition right before remote.portsAttributes update
-          injectPort5000OnPortsAttrRead = true;
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === "http://127.0.0.1:" + p1), true);
-          assert.equal(env.globalCfg["remote.portsAttributes"]["5000"].label, "App", "#6: concurrent port 5000 MUST be preserved");
+          },
+        },
+      );
+      try {
+        injectPort5000OnPortsAttrRead = true;
+        env.activate();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
+        assert.equal(
+          ((env.globalCfg["remote.portsAttributes"] as Record<string, { label?: string }>)["5000"])?.label,
+          "App",
+          "#6: concurrent port 5000 MUST be preserved",
+        );
 
-          // Convergence #2: non-Machine setting (logLevel) change MUST NOT write http.proxy
-          const writesBeforeLog = httpProxyWrites;
-          env.globalCfg["antigravityTether.logLevel"] = "debug";
-          env.fireConfig();
-          await new Promise((r) => setTimeout(r, 150));
-          assert.equal(httpProxyWrites, writesBeforeLog, "Convergence #2: logLevel change must skip Machine http.proxy write");
+        const writesBeforeLog = httpProxyWrites;
+        env.globalCfg["antigravityTether.logLevel"] = "debug";
+        env.fireConfigChange();
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(httpProxyWrites, writesBeforeLog, "Convergence #2: logLevel change must skip Machine http.proxy write");
 
-          // #9: concurrent Promise.all([toggleRoutingMode(), toggleRoutingMode()]) toggles twice back to "auto"
-          assert.equal(env.globalCfg["antigravityTether.routingMode"], "auto");
-          await Promise.all([
-            env.commands.get("antigravityTether.toggleRoutingMode")(),
-            env.commands.get("antigravityTether.toggleRoutingMode")(),
-          ]);
-          assert.equal(env.globalCfg["antigravityTether.routingMode"], "auto", "#9: double concurrent toggle must return to auto");
+        assert.equal(env.globalCfg["antigravityTether.routingMode"], "auto");
+        await Promise.all([
+          env.commands.get("antigravityTether.toggleRoutingMode")?.() as Promise<void>,
+          env.commands.get("antigravityTether.toggleRoutingMode")?.() as Promise<void>,
+        ]);
+        assert.equal(env.globalCfg["antigravityTether.routingMode"], "auto", "#9: double concurrent toggle must return to auto");
 
-          // #2: Full failure sequence — existing backup for p1 -> switch to p2 -> http.proxy write fails ->
-          // disableAndCleanup() restores p1 back to original (undefined) and deletes backup!
-          const savedBefore = env.globalStateMap.get("antigravityTether.savedMachineSettings.v2");
-          assert.ok(savedBefore);
-          assert.equal(savedBefore.proxy.lastWritten, "http://127.0.0.1:" + p1);
-          failP2ProxyWrite = true;
-          env.globalCfg["antigravityTether.remoteProxyPort"] = p2;
-          env.fireConfig();
-          assert.equal(await waitUntil(() => p2ProxyWriteFailed && isPortOpen(p1), 4_000), true, "#2: p2 proxy write must fail and p1 recover");
-          await new Promise((r) => setTimeout(r, 150));
-          assert.equal(env.globalCfg["http.proxy"], "http://127.0.0.1:" + p1, "#2: http.proxy remains p1 after failed p2 write");
-          const savedAfterFail = env.globalStateMap.get("antigravityTether.savedMachineSettings.v2");
-          assert.equal(savedAfterFail.proxy.lastWritten, "http://127.0.0.1:" + p1, "#2: lastWritten stays confirmed p1");
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(env.globalCfg["http.proxy"], undefined, "#2: disableAndCleanup must restore p1 back to original undefined");
-          assert.equal(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), false, "#2: backup must be deleted after restore");
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
-          ext.deactivate();
-        }
+        const savedBefore = env.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as {
+          proxy: { lastWritten?: string };
+        };
+        assert.ok(savedBefore);
+        assert.equal(savedBefore.proxy.lastWritten, `http://127.0.0.1:${p1}`);
+        failP2ProxyWrite = true;
+        env.globalCfg["antigravityTether.remoteProxyPort"] = p2;
+        env.fireConfigChange();
+        assert.equal(await waitUntil(() => p2ProxyWriteFailed && isPortOpen(p1), 4_000), true, "#2: p2 proxy write must fail and p1 recover");
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`, "#2: http.proxy remains p1 after failed p2 write");
+        const savedAfterFail = env.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as {
+          proxy: { lastWritten?: string };
+        };
+        assert.equal(savedAfterFail.proxy.lastWritten, `http://127.0.0.1:${p1}`, "#2: lastWritten stays confirmed p1");
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(env.globalCfg["http.proxy"], undefined, "#2: disableAndCleanup must restore p1 back to original undefined");
+        assert.equal(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), false, "#2: backup must be deleted after restore");
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+      } finally {
+        env.cleanup();
+      }
+    }
 
-        // --- Sub-scenario 2: #4 (autoConfigureHttpProxy true->false restore fail -> re-save true converges + unset key reverts to undefined) ---
+    // --- Sub-scenario 2: #4 (autoConfigureHttpProxy true->false restore fail -> re-save true converges + unset key reverts to undefined) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      let failRestoreUnset = false;
+      let restoreFailedOnce = false;
+      let failIdleWrite = false;
+      let proxyWriteCount = 0;
+
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          let failRestoreUnset = false;
-          let restoreFailedOnce = false;
-          let failIdleWrite = false;
-          let proxyWriteCount = 0;
-
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": true,
-            // remoteIdleTimeoutMinutes intentionally UNSET on disk!
-          }, [], {
-            onConfigUpdate: async (full, val) => {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+        },
+        {
+          version: "0.2.3",
+          hooks: {
+            onConfigUpdate: (full, val) => {
               if (full === "http.proxy") {
                 proxyWriteCount += 1;
                 if (failRestoreUnset && val === undefined) {
@@ -528,256 +394,233 @@ describe("v0.2.3 Findings #2, #4, #5, #6, #7 & #9 — bundled remote/dist/extens
                 throw new Error("sim-second-setting-write-fail");
               }
             },
-          });
-          activeMock = env.mockVscode;
-          activePanelHook = env.setPanelBridge;
-          const ext = loadFreshExt();
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === "http://127.0.0.1:" + p1), true);
+          },
+        },
+      );
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
 
-          env.commands.get("antigravityTether.openPanel")();
-          const bridge = env.getPanelBridge();
-          assert.ok(bridge);
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
+        assert.ok(bridge);
 
-          // Test reverting previously-unset key to undefined when a subsequent setting write throws
-          assert.equal("antigravityTether.remoteIdleTimeoutMinutes" in env.globalCfg, false);
-          failIdleWrite = true;
-          await assert.rejects(
-            () => bridge.onSaveRemoteSettings({
+        assert.equal("antigravityTether.remoteIdleTimeoutMinutes" in env.globalCfg, false);
+        failIdleWrite = true;
+        await assert.rejects(
+          () =>
+            bridge.onSaveRemoteSettings({
               remoteProxyPort: p1,
               tunnelPort: t1,
               remoteIdleTimeoutMinutes: 30,
               bootQueueTimeoutMs: 12000,
               autoConfigureHttpProxy: false,
             }),
-            /sim-second-setting-write-fail/,
-          );
-          assert.equal(
-            env.globalCfg["antigravityTether.remoteIdleTimeoutMinutes"],
-            undefined,
-            "#4: previously-unset key must revert to undefined (not default value) on partial write failure",
-          );
-          assert.equal("antigravityTether.remoteIdleTimeoutMinutes" in env.globalCfg, false);
+          /sim-second-setting-write-fail/,
+        );
+        assert.equal(env.globalCfg["antigravityTether.remoteIdleTimeoutMinutes"], undefined, "#4: previously-unset key must revert to undefined");
+        assert.equal("antigravityTether.remoteIdleTimeoutMinutes" in env.globalCfg, false);
 
-          // Now save autoConfigureHttpProxy: false where http.proxy restore fails
-          failRestoreUnset = true;
-          await assert.rejects(
-            () => bridge.onSaveRemoteSettings({
+        failRestoreUnset = true;
+        await assert.rejects(
+          () =>
+            bridge.onSaveRemoteSettings({
               remoteProxyPort: p1,
               tunnelPort: t1,
               remoteIdleTimeoutMinutes: 15,
               bootQueueTimeoutMs: 12000,
               autoConfigureHttpProxy: false,
             }),
-            /sim-restore-fail-on-false/,
-          );
-          assert.equal(restoreFailedOnce, true);
-          assert.equal(env.globalCfg["antigravityTether.autoConfigureHttpProxy"], false, "#4: disk reflects false");
+          /sim-restore-fail-on-false/,
+        );
+        assert.equal(restoreFailedOnce, true);
+        assert.equal(env.globalCfg["antigravityTether.autoConfigureHttpProxy"], false, "#4: disk reflects false");
 
-          // User re-saves true -> must NOT skip disk write, and disk/memory/Machine must all converge!
-          const writesBeforeResave = proxyWriteCount;
-          await bridge.onSaveRemoteSettings({
-            remoteProxyPort: p1,
-            tunnelPort: t1,
-            remoteIdleTimeoutMinutes: 15,
-            bootQueueTimeoutMs: 12000,
-            autoConfigureHttpProxy: true,
-          });
-          assert.equal(env.globalCfg["antigravityTether.autoConfigureHttpProxy"], true, "#4: re-save MUST write true to disk");
-          assert.equal(env.globalCfg["http.proxy"], "http://127.0.0.1:" + p1, "#4: Machine http.proxy converged");
-          assert.equal(proxyWriteCount, writesBeforeResave, "#4: http.proxy already p1 so converged cleanly without error");
+        const writesBeforeResave = proxyWriteCount;
+        await bridge.onSaveRemoteSettings({
+          remoteProxyPort: p1,
+          tunnelPort: t1,
+          remoteIdleTimeoutMinutes: 15,
+          bootQueueTimeoutMs: 12000,
+          autoConfigureHttpProxy: true,
+        });
+        assert.equal(env.globalCfg["antigravityTether.autoConfigureHttpProxy"], true, "#4: re-save MUST write true to disk");
+        assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`, "#4: Machine http.proxy converged");
+        assert.equal(proxyWriteCount, writesBeforeResave, "#4: http.proxy already p1 so converged cleanly without error");
 
-          // Flip to false again cleanly to verify in-memory runtimeConfig also matches true->false transition
-          await bridge.onSaveRemoteSettings({
-            remoteProxyPort: p1,
-            tunnelPort: t1,
-            remoteIdleTimeoutMinutes: 15,
-            bootQueueTimeoutMs: 12000,
-            autoConfigureHttpProxy: false,
-          });
-          assert.equal(env.globalCfg["http.proxy"], undefined, "#4: subsequent true->false restores http.proxy cleanly");
+        await bridge.onSaveRemoteSettings({
+          remoteProxyPort: p1,
+          tunnelPort: t1,
+          remoteIdleTimeoutMinutes: 15,
+          bootQueueTimeoutMs: 12000,
+          autoConfigureHttpProxy: false,
+        });
+        assert.equal(env.globalCfg["http.proxy"], undefined, "#4: subsequent true->false restores http.proxy cleanly");
 
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
-          ext.deactivate();
-          activePanelHook = null;
-        }
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+      } finally {
+        env.cleanup();
+      }
+    }
 
-        // --- Sub-scenario 3: #5 (pending restore after failed disable -> port change + autoConfigureHttpProxy: false while disabled -> re-enable restores stranded old http.proxy & clears backup) ---
+    // --- Sub-scenario 3: #5 (pending restore after failed disable -> port change + autoConfigureHttpProxy: false while disabled -> re-enable restores stranded old http.proxy & clears backup) ---
+    {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      const p2 = await allocFreePort();
+      let failDisableRestore = false;
+
+      const env = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const t1 = await allocPort();
-          const p2 = await allocPort();
-          let failDisableRestore = false;
-
-          const env = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": t1,
-            "antigravityTether.autoConfigureHttpProxy": true,
-          }, [], {
-            onConfigUpdate: async (full, val) => {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+        },
+        {
+          version: "0.2.3",
+          hooks: {
+            onConfigUpdate: (full, val) => {
               if (failDisableRestore && full === "http.proxy" && val === undefined) {
                 failDisableRestore = false;
                 throw new Error("sim-disable-restore-fail");
               }
             },
-          });
-          activeMock = env.mockVscode;
-          activePanelHook = env.setPanelBridge;
-          const ext = loadFreshExt();
-          ext.activate(env.ctx);
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === "http://127.0.0.1:" + p1), true);
+          },
+        },
+      );
+      try {
+        env.activate();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
 
-          // Fail http.proxy restore during disable -> http.proxy stranded at p1, backup retained
-          failDisableRestore = true;
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
-          assert.equal(env.globalCfg["http.proxy"], "http://127.0.0.1:" + p1, "#5: old http.proxy stranded after failed disable");
-          assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "#5: backup retained");
+        failDisableRestore = true;
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+        assert.equal(env.globalCfg["http.proxy"], `http://127.0.0.1:${p1}`, "#5: old http.proxy stranded after failed disable");
+        assert.ok(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), "#5: backup retained");
 
-          // While disabled: change port p1 -> p2 AND set autoConfigureHttpProxy: false
-          env.commands.get("antigravityTether.openPanel")();
-          const bridge = env.getPanelBridge();
-          const saveRes = await bridge.onSaveRemoteSettings({
-            remoteProxyPort: p2,
-            tunnelPort: t1,
-            remoteIdleTimeoutMinutes: 15,
-            bootQueueTimeoutMs: 12000,
-            autoConfigureHttpProxy: false,
-          });
-          assert.equal(saveRes.pendingEnable, true);
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
+        assert.ok(bridge);
+        const saveRes = await bridge.onSaveRemoteSettings({
+          remoteProxyPort: p2,
+          tunnelPort: t1,
+          remoteIdleTimeoutMinutes: 15,
+          bootQueueTimeoutMs: 12000,
+          autoConfigureHttpProxy: false,
+        });
+        assert.equal(saveRes.pendingEnable, true);
 
-          // Re-enable -> daemon boots on p2, stranded old p1 http.proxy restored to undefined, backup cleared!
-          await bridge.onReconnect();
-          assert.equal(await waitUntil(() => isPortOpen(p2), 4_000), true, "#5: re-enable boots daemon on p2");
-          assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === undefined, 3_000), true, "#5: stranded old http.proxy restored on re-enable");
-          assert.equal(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), false, "#5: backup cleared on re-enable");
+        await bridge.onReconnect();
+        assert.equal(await waitUntil(() => isPortOpen(p2), 4_000), true, "#5: re-enable boots daemon on p2");
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === undefined, 3_000), true, "#5: stranded old http.proxy restored on re-enable");
+        assert.equal(env.globalStateMap.has("antigravityTether.savedMachineSettings.v2"), false, "#5: backup cleared on re-enable");
 
-          await env.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p2))), true);
-          ext.deactivate();
-          activePanelHook = null;
-        }
+        await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p2))), true);
+      } finally {
+        env.cleanup();
+      }
+    }
 
-        // --- Sub-scenario 4: #7 Sole-window WELCOME tunnelPort mismatch (existing p1/t_old, configured p1/t_new) ---
+    // --- Sub-scenario 4: #7 Sole-window WELCOME tunnelPort mismatch (existing p1/t_old, configured p1/t_new) ---
+    {
+      const p1 = await allocFreePort();
+      const tOld = await allocFreePort();
+      const tNew = await allocFreePort();
+
+      const envOld = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const tOld = await allocPort();
-          const tNew = await allocPort();
-
-          const envOld = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": tOld,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envOld.mockVscode;
-          const extOld = loadFreshExt();
-          extOld.activate(envOld.ctx);
-          assert.equal(await waitUntil(() => envOld.connectTunnelCalls.length >= 1, 4_000), true);
-          assert.equal(envOld.connectTunnelCalls[0].tunnelPort, tOld);
-          // Deactivate WITHOUT disableAndCleanup so daemon remains running on p1/tOld with 0 active windows
-          extOld.deactivate();
-          await new Promise((r) => setTimeout(r, 150));
-          assert.equal(await isPortOpen(p1), true, "#7 sole: old daemon still running on p1/tOld");
-
-          const envNew = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": tNew,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envNew.mockVscode;
-          const extNew = loadFreshExt();
-          extNew.activate(envNew.ctx);
-          assert.equal(await waitUntil(() => envNew.connectTunnelCalls.length >= 1, 5_000), true, "#7 sole: restarted daemon connects on tNew");
-          assert.equal(
-            envNew.connectTunnelCalls.some((c) => c.tunnelPort === tOld),
-            false,
-            "#7 sole: MUST NEVER invoke connectTunnel on tOld",
-          );
-          assert.equal(envNew.connectTunnelCalls[0].tunnelPort, tNew);
-          assert.equal(await isPortOpen(p1), true);
-          assert.equal(await isPortOpen(tNew), true);
-
-          await envNew.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
-          extNew.deactivate();
-        }
-
-        // --- Sub-scenario 5: #7 Multi-window WELCOME tunnelPort mismatch (Window A active on p1/t_old, Window B wants p1/t_new) ---
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": tOld,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.3" },
+      );
+      const envNew = createRemoteExtensionHarness(
         {
-          const p1 = await allocPort();
-          const tOld = await allocPort();
-          const tNew = await allocPort();
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": tNew,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.3" },
+      );
+      try {
+        envOld.activate();
+        assert.equal(await waitUntil(() => envOld.connectTunnelCalls.length >= 1, 4_000), true);
+        assert.equal(envOld.connectTunnelCalls[0]!["tunnelPort"], tOld);
+        envOld.deactivate();
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(await isPortOpen(p1), true, "#7 sole: old daemon still running on p1/tOld");
 
-          const envA = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": tOld,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envA.mockVscode;
-          const extA = loadFreshExt();
-          extA.activate(envA.ctx);
-          assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1, 4_000), true);
-          assert.equal(envA.connectTunnelCalls[0].tunnelPort, tOld);
+        envNew.activate();
+        assert.equal(await waitUntil(() => envNew.connectTunnelCalls.length >= 1, 5_000), true, "#7 sole: restarted daemon connects on tNew");
+        assert.equal(
+          envNew.connectTunnelCalls.some((c) => c["tunnelPort"] === tOld),
+          false,
+          "#7 sole: MUST NEVER invoke connectTunnel on tOld",
+        );
+        assert.equal(envNew.connectTunnelCalls[0]!["tunnelPort"], tNew);
+        assert.equal(await isPortOpen(p1), true);
+        assert.equal(await isPortOpen(tNew), true);
 
-          const envB = makeEnv({
-            "antigravityTether.remoteProxyPort": p1,
-            "antigravityTether.tunnelPort": tNew,
-            "antigravityTether.autoConfigureHttpProxy": false,
-          }, []);
-          activeMock = envB.mockVscode;
-          const extB = loadFreshExt();
-          extB.activate(envB.ctx);
-          assert.equal(
-            await waitUntil(() => envB.warnings.some((w) => /port conflict|端口冲突/i.test(w)), 4_000),
-            true,
-            "#7 multi: Window B must warn about multi-window port conflict",
-          );
-          assert.equal(
-            envB.connectTunnelCalls.some((c) => c.tunnelPort === tOld),
-            false,
-            "#7 multi: Window B MUST NEVER invoke connectTunnel on tOld",
-          );
-          assert.equal(envB.connectTunnelCalls.length, 0, "#7 multi: Window B must not connect tunnel at all on conflict");
-          assert.equal(await isPortOpen(p1), true, "#7 multi: Window A's daemon MUST remain alive");
-          assert.equal(await isPortOpen(tOld), true, "#7 multi: Window A's tOld listener MUST remain alive");
+        await (envNew.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+      } finally {
+        envNew.cleanup();
+        envOld.cleanup();
+      }
+    }
 
-          extB.deactivate();
-          activeMock = envA.mockVscode;
-          await envA.commands.get("antigravityTether.disableAndCleanup")();
-          assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
-          extA.deactivate();
-        }
+    // --- Sub-scenario 5: #7 Multi-window WELCOME tunnelPort mismatch (Window A active on p1/t_old, Window B wants p1/t_new) ---
+    {
+      const p1 = await allocFreePort();
+      const tOld = await allocFreePort();
+      const tNew = await allocFreePort();
 
-        clearTimeout(keepAlive);
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-        process.stdout.write("V023_HARNESS_OK");
-      };
+      const envA = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": tOld,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.3" },
+      );
+      const envB = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": tNew,
+          "antigravityTether.autoConfigureHttpProxy": false,
+        },
+        { version: "0.2.3" },
+      );
+      try {
+        envA.activate();
+        assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1, 4_000), true);
+        assert.equal(envA.connectTunnelCalls[0]!["tunnelPort"], tOld);
 
-      run().catch((err) => {
-        console.error(err);
-        process.exit(1);
-      });
-    `;
+        envB.activate();
+        assert.equal(
+          await waitUntil(() => envB.warnings.some((w) => /port conflict|端口冲突/i.test(w)), 4_000),
+          true,
+          "#7 multi: Window B must warn about multi-window port conflict",
+        );
+        assert.equal(
+          envB.connectTunnelCalls.some((c) => c["tunnelPort"] === tOld),
+          false,
+          "#7 multi: Window B MUST NEVER invoke connectTunnel on tOld",
+        );
+        assert.equal(envB.connectTunnelCalls.length, 0, "#7 multi: Window B must not connect tunnel at all on conflict");
+        assert.equal(await isPortOpen(p1), true, "#7 multi: Window A's daemon MUST remain alive");
+        assert.equal(await isPortOpen(tOld), true, "#7 multi: Window A's tOld listener MUST remain alive");
 
-    const out = await new Promise<string>((resolveOut, rejectOut) => {
-      const child = spawn(process.execPath, ["-e", harnessScript], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (c: Buffer) => {
-        stdout += c.toString("utf8");
-      });
-      child.stderr.on("data", (c: Buffer) => {
-        stderr += c.toString("utf8");
-      });
-      child.once("error", rejectOut);
-      child.once("close", (code) => {
-        if (code !== 0) rejectOut(new Error(`v0.2.3 harness failed (${code}): ${stderr}`));
-        else resolveOut(stdout);
-      });
-    });
-    assert.ok(out.includes("V023_HARNESS_OK"), `Unexpected output: ${out}`);
+        envB.deactivate();
+        await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
+      } finally {
+        envB.cleanup();
+        envA.cleanup();
+      }
+    }
   });
 });

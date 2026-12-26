@@ -353,18 +353,25 @@ export function shouldBypassProxy(
   return matchesAnyPattern(hostname, noProxyList);
 }
 
+export interface MergedNoProxyEntries {
+  merged: string[];
+  added: string[];
+}
+
 /**
- * Merges an existing NO_PROXY string with required entries, preserving existing user
- * entries and avoiding case-insensitive duplicates.
+ * Merges an existing NO_PROXY array or comma-separated string with required entries,
+ * trimming entries, deduplicating case-insensitively while preserving existing entries'
+ * order and casing, and returning both the merged list and only the newly appended entries.
  */
-export function mergeNoProxy(
-  existing: string | undefined,
+export function mergeNoProxyEntries(
+  existing: readonly string[] | string | undefined,
   required: readonly string[] = DEFAULT_NO_PROXY,
-): string {
+): MergedNoProxyEntries {
   const seen = new Set<string>();
   const merged: string[] = [];
+  const added: string[] = [];
 
-  const addEntry = (raw: string): void => {
+  const addExisting = (raw: string): void => {
     const entry = raw.trim();
     if (entry.length === 0) {
       return;
@@ -376,15 +383,39 @@ export function mergeNoProxy(
     }
   };
 
-  if (existing) {
+  if (typeof existing === "string") {
     for (const part of existing.split(",")) {
-      addEntry(part);
+      addExisting(part);
+    }
+  } else if (existing !== undefined) {
+    for (const part of existing) {
+      addExisting(part);
     }
   }
 
   for (const req of required) {
-    addEntry(req);
+    const entry = req.trim();
+    if (entry.length === 0) {
+      continue;
+    }
+    const key = entry.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(entry);
+      added.push(entry);
+    }
   }
 
-  return merged.join(",");
+  return { merged, added };
+}
+
+/**
+ * Merges an existing NO_PROXY string with required entries, preserving existing user
+ * entries and avoiding case-insensitive duplicates.
+ */
+export function mergeNoProxy(
+  existing: string | undefined,
+  required: readonly string[] = DEFAULT_NO_PROXY,
+): string {
+  return mergeNoProxyEntries(existing, required).merged.join(",");
 }

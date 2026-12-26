@@ -74,10 +74,10 @@
 
 ```bash
 # 1. 在本地终端安装本地端扩展
-antigravity --install-extension ./antigravity-tether-local-0.2.3.vsix
+antigravity --install-extension ./antigravity-tether-local-0.2.4.vsix
 
 # 2. 在远程 SSH 主机（或连接到远程后的终端）安装远程端扩展
-antigravity --install-extension ./antigravity-tether-remote-0.2.3.vsix
+antigravity --install-extension ./antigravity-tether-remote-0.2.4.vsix
 ```
 
 #### 通过图形界面安装
@@ -168,7 +168,7 @@ antigravity --install-extension ./antigravity-tether-remote-0.2.3.vsix
    - **`Antigravity Tether (Remote)`**：记录远端扩展生命周期、端口转发 URI、`http.proxy` 管理以及从远端守护进程实时推送的日志。
    - **`Antigravity Tether (Local)`**：记录本地扩展激活、上游代理探测及 `local-tunnel-worker` 隧道重连事件。
 2. **远端守护进程持久化轮转日志文件**：
-   - 路径：`/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`（位于当前用户独占的 `0700` 私有目录 `/tmp/antigravity-tether-<uid>/` 内，文件权限 `0600`，同目录存放守护进程套接字 `daemon-<proxyPort>.sock`）。
+   - 路径：`/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`（位于当前用户独占的 `0700` 私有目录 `/tmp/antigravity-tether-<uid>/` 内，文件权限 `0600`，同目录存放守护进程套接字 `daemon-<proxyPort>.sock`；从 `<= 0.2.2` 升级时会自动平滑接管旧版守护进程并迁移至该 `0700` 私有运行目录）。
    - 自动轮转：单文件超过 **2 MiB** 时自动轮转为 `.1`（最多保留 1 份备份）。
    - 热切换排障：将 `antigravityTether.logLevel` 设为 `"debug"`（可在控制面板中即时切换，无需重启），即可在 Output 频道与日志文件中查看每一条请求的 `/proc` PID 归属或域名匹配分流决策。
 

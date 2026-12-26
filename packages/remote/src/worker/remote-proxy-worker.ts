@@ -1601,6 +1601,28 @@ export class RemoteProxyDaemon extends EventEmitter<RemoteProxyDaemonEventMap> {
       }
     }
 
+    // H3: Reject port-mismatched HELLO BEFORE mutating windows, anchors, timers, config, or Leader!
+    if (
+      (msg.expectedProxyPort !== undefined && msg.expectedProxyPort !== this.actualProxyPort) ||
+      (msg.expectedTunnelPort !== undefined && msg.expectedTunnelPort !== this.actualTunnelPort)
+    ) {
+      this.logger.warn(
+        `Rejected HELLO port mismatch from ${msg.windowId} (expected=${msg.expectedProxyPort ?? "*"}/${msg.expectedTunnelPort ?? "*"}, actual=${this.actualProxyPort}/${this.actualTunnelPort}); zero daemon state mutated`,
+      );
+      sendNdjson(socket, {
+        type: "WELCOME",
+        requestId: msg.requestId,
+        daemonPid: process.pid,
+        protocolVersion: PROTOCOL_VERSION,
+        role: "standby",
+        tokenHex: "",
+        tunnelPort: this.actualTunnelPort,
+        proxyPort: this.actualProxyPort,
+        status: this.getStatusSnapshot(),
+      } satisfies DaemonToRemoteExtMessage);
+      return;
+    }
+
     const now = Date.now();
     const existing = this.windows.get(msg.windowId);
     if (existing && existing.socket !== socket) {

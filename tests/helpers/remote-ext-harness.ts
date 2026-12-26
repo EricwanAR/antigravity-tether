@@ -1,0 +1,344 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import Module from "node:module";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { LocalProxyConfig, LocalWorkerStatus } from "../../packages/shared/src/index.ts";
+
+export interface HarnessPanelBridge {
+  onSaveRemoteSettings(settings: {
+    remoteProxyPort: number;
+    tunnelPort: number;
+    remoteIdleTimeoutMinutes: number;
+    bootQueueTimeoutMs: number;
+    autoConfigureHttpProxy: boolean;
+  }): Promise<{ restarted: boolean; pendingEnable?: boolean }>;
+  onReconnect(): Promise<void>;
+  onSaveLocalProxy?(cfg: LocalProxyConfig): Promise<unknown>;
+}
+
+export interface HarnessHooks {
+  onInspect?: (fullKey: string, cfg: Record<string, unknown>) => void;
+  onConfigUpdate?: (
+    fullKey: string,
+    val: unknown,
+    cfg: Record<string, unknown>,
+  ) => void | Promise<void>;
+  onStateUpdate?: (key: string, val: unknown) => void | Promise<void>;
+  onAsExternalUri?: (uriStr: string) => string | Promise<string>;
+  onConnectTunnel?: (arg: unknown) => unknown | Promise<unknown>;
+}
+
+export interface HarnessEnv {
+  tmpDir: string;
+  globalCfg: Record<string, unknown>;
+  globalStateMap: Map<string, unknown>;
+  commands: Map<string, (...args: unknown[]) => unknown>;
+  connectTunnelCalls: Array<Record<string, unknown>>;
+  asExternalUriCalls: string[];
+  warnings: string[];
+  errors: string[];
+  infoMessages: string[];
+  mockVscode: Record<string, unknown>;
+  ctx: {
+    extensionPath: string;
+    extension: { packageJSON: { version: string } };
+    subscriptions: Array<{ dispose(): void }>;
+    globalState: {
+      get: (k: string) => unknown;
+      update: (k: string, v: unknown) => Promise<void>;
+    };
+  };
+  fireConfigChange(section?: string): void;
+  getPanelBridge(): HarnessPanelBridge | null;
+  activate(): void;
+  deactivate(): void;
+  cleanup(): void;
+}
+
+export interface LoadedExtension {
+  activate(ctx: HarnessEnv["ctx"]): void;
+  deactivate(): void;
+}
+
+const DEFAULT_EXT_BUNDLE_PATH = resolve("packages/remote/dist/extension.js");
+
+let activeMockVscode: Record<string, unknown> | null = null;
+let activePanelHook: ((bridge: HarnessPanelBridge) => void) | null = null;
+let loaderPatched = false;
+
+function ensureLoaderPatched(): void {
+  if (loaderPatched) {
+    return;
+  }
+  const mod = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origLoad = mod._load;
+  mod._load = function (request: string, parent: unknown, isMain: boolean): unknown {
+    if (request === "vscode" && activeMockVscode !== null) {
+      return activeMockVscode;
+    }
+    if (request === "./panel.js" && activePanelHook !== null) {
+      const hook = activePanelHook;
+      return {
+        createTetherPanel: (bridge: HarnessPanelBridge) => {
+          hook(bridge);
+          return {
+            reveal() {},
+            postState() {},
+            dispose() {},
+          };
+        },
+      };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+  loaderPatched = true;
+}
+
+export function loadFreshRemoteExtension(bundlePath = DEFAULT_EXT_BUNDLE_PATH): LoadedExtension {
+  ensureLoaderPatched();
+  const req = Module.createRequire(import.meta.url);
+  const resolved = req.resolve(bundlePath);
+  delete req.cache[resolved];
+  return req(resolved) as LoadedExtension;
+}
+
+export function makeConnectedLocalStatus(): LocalWorkerStatus {
+  return {
+    state: "connected",
+    localProxy: { host: "127.0.0.1", port: 7890, type: "http" },
+    tunnelEndpoint: null,
+    rttMs: 1,
+    activeStreams: 0,
+    totalStreams: 0,
+    bytesUp: 0,
+    bytesDown: 0,
+    connectedAt: Date.now(),
+    reconnectAttempt: 0,
+    lastError: null,
+    pid: null,
+  };
+}
+
+export async function allocFreePort(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((res, rej) => {
+    srv.once("error", rej);
+    srv.listen(0, "127.0.0.1", () => res());
+  });
+  const addr = srv.address();
+  const port = addr && typeof addr !== "string" ? addr.port : 0;
+  await new Promise<void>((res) => srv.close(() => res()));
+  return port;
+}
+
+export function isPortOpen(port: number): Promise<boolean> {
+  return new Promise((res) => {
+    const s = net.connect(port, "127.0.0.1");
+    s.once("connect", () => {
+      s.destroy();
+      res(true);
+    });
+    s.once("error", () => res(false));
+  });
+}
+
+export async function waitUntil(
+  pred: () => boolean | Promise<boolean>,
+  timeoutMs = 4_000,
+  intervalMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await pred()) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return false;
+}
+
+export function createRemoteExtensionHarness(
+  initialCfg: Record<string, unknown>,
+  options?: {
+    version?: string;
+    initialState?: Array<[string, unknown]>;
+    hooks?: HarnessHooks;
+    bundlePath?: string;
+    tmpDir?: string;
+  },
+): HarnessEnv {
+  const ownedTmpDir = options?.tmpDir === undefined;
+  const tmpDir = options?.tmpDir ?? mkdtempSync(join(tmpdir(), "at-ext-harness-"));
+  const globalCfg: Record<string, unknown> = { ...initialCfg };
+  const globalStateMap = new Map<string, unknown>(options?.initialState ?? []);
+  const commands = new Map<string, (...args: unknown[]) => unknown>();
+  const cfgListeners: Array<(ev: { affectsConfiguration(s: string): boolean }) => void> = [];
+  const connectTunnelCalls: Array<Record<string, unknown>> = [];
+  const asExternalUriCalls: string[] = [];
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  const infoMessages: string[] = [];
+  const hooks = options?.hooks ?? {};
+  let panelBridge: HarnessPanelBridge | null = null;
+  let extInstance: LoadedExtension | null = null;
+
+  const mockVscode: Record<string, unknown> = {
+    env: {
+      remoteName: "ssh-remote",
+      language: "en",
+      appRoot: tmpDir,
+      asExternalUri: async (u: { toString(skipEncoding?: boolean): string }) => {
+        const uriStr = u.toString(true);
+        asExternalUriCalls.push(uriStr);
+        const mapped = hooks.onAsExternalUri ? await hooks.onAsExternalUri(uriStr) : uriStr;
+        return { toString: () => mapped };
+      },
+    },
+    Uri: {
+      parse: (s: string) => ({ toString: () => s }),
+    },
+    ConfigurationTarget: { Global: 1 },
+    window: {
+      createOutputChannel: () => ({
+        info() {},
+        warn() {},
+        error() {},
+        debug() {},
+        show() {},
+        dispose() {},
+      }),
+      showWarningMessage: async (m: unknown) => {
+        warnings.push(String(m));
+        return "Disable & Clean Up";
+      },
+      showErrorMessage: async (m: unknown) => {
+        errors.push(String(m));
+        return undefined;
+      },
+      showInformationMessage: async (m: unknown) => {
+        infoMessages.push(String(m));
+        return undefined;
+      },
+      showQuickPick: async () => undefined,
+    },
+    commands: {
+      registerCommand: (id: string, fn: (...args: unknown[]) => unknown) => {
+        commands.set(id, fn);
+        return { dispose() {} };
+      },
+      executeCommand: async (id: string, arg?: unknown) => {
+        if (id === "antigravityTether.internal.local.connectTunnel") {
+          if (arg && typeof arg === "object") {
+            connectTunnelCalls.push(arg as Record<string, unknown>);
+          }
+          if (hooks.onConnectTunnel) {
+            return hooks.onConnectTunnel(arg);
+          }
+          return { ok: true, status: makeConnectedLocalStatus() };
+        }
+        const handler = commands.get(id);
+        if (handler) {
+          return handler(arg);
+        }
+        return undefined;
+      },
+    },
+    workspace: {
+      getConfiguration: (section: string) => ({
+        get: (k: string, def?: unknown) => {
+          const full = `${section}.${k}`;
+          return full in globalCfg ? globalCfg[full] : def;
+        },
+        inspect: (k: string) => {
+          const full = `${section}.${k}`;
+          hooks.onInspect?.(full, globalCfg);
+          return { globalValue: globalCfg[full] };
+        },
+        update: async (k: string, val: unknown) => {
+          const full = `${section}.${k}`;
+          if (hooks.onConfigUpdate) {
+            await hooks.onConfigUpdate(full, val, globalCfg);
+          }
+          if (val === undefined) {
+            delete globalCfg[full];
+          } else {
+            globalCfg[full] = val;
+          }
+          for (const cb of cfgListeners) {
+            cb({ affectsConfiguration: (s) => full.startsWith(s) });
+          }
+        },
+      }),
+      onDidChangeConfiguration: (cb: (ev: { affectsConfiguration(s: string): boolean }) => void) => {
+        cfgListeners.push(cb);
+        return { dispose() {} };
+      },
+    },
+  };
+
+  const ctx: HarnessEnv["ctx"] = {
+    extensionPath: tmpDir,
+    extension: { packageJSON: { version: options?.version ?? "0.2.4" } },
+    subscriptions: [],
+    globalState: {
+      get: (k) => globalStateMap.get(k),
+      update: async (k, v) => {
+        if (hooks.onStateUpdate) {
+          await hooks.onStateUpdate(k, v);
+        }
+        if (v === undefined) {
+          globalStateMap.delete(k);
+        } else {
+          globalStateMap.set(k, v);
+        }
+      },
+    },
+  };
+
+  return {
+    tmpDir,
+    globalCfg,
+    globalStateMap,
+    commands,
+    connectTunnelCalls,
+    asExternalUriCalls,
+    warnings,
+    errors,
+    infoMessages,
+    mockVscode,
+    ctx,
+    fireConfigChange: (section = "antigravityTether") => {
+      for (const cb of cfgListeners) {
+        cb({ affectsConfiguration: (s) => s === section });
+      }
+    },
+    getPanelBridge: () => panelBridge,
+    activate: () => {
+      activeMockVscode = mockVscode;
+      activePanelHook = (b) => {
+        panelBridge = b;
+      };
+      extInstance = loadFreshRemoteExtension(options?.bundlePath);
+      extInstance.activate(ctx);
+    },
+    deactivate: () => {
+      activeMockVscode = mockVscode;
+      extInstance?.deactivate();
+      extInstance = null;
+    },
+    cleanup: () => {
+      try {
+        extInstance?.deactivate();
+      } catch {
+        // Ignore cleanup errors
+      }
+      extInstance = null;
+      if (ownedTmpDir) {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  };
+}

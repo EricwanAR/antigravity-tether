@@ -27,7 +27,7 @@ import {
   DEFAULT_NO_PROXY,
   DEFAULT_ROUTING_MODE,
   detectAntigravityVersion,
-  mergeNoProxy,
+  mergeNoProxyEntries,
   MIN_ANTIGRAVITY_IDE_VERSION,
   NdjsonFramer,
   PROTOCOL_VERSION,
@@ -54,7 +54,13 @@ import {
   type RemoteStateNotification,
   type RoutingMode,
 } from "@antigravity-tether/shared";
-import { ensureRemoteDaemon, type EnsureRemoteDaemonResult } from "./early-bind.ts";
+import {
+  ensureRemoteDaemon,
+  LegacyDaemonConflictError,
+  probeDaemonSocket,
+  type EnsureRemoteDaemonOptions,
+  type EnsureRemoteDaemonResult,
+} from "./early-bind.ts";
 import { detectRunningAgyPids } from "./worker/proc-classifier.ts";
 import type {
   createTetherPanel,
@@ -66,6 +72,13 @@ import type {
 const STATE_KEY_SAVED_HTTP_SETTINGS_V1 = "antigravityTether.savedHttpSettings.v1";
 const STATE_KEY_SAVED_MACHINE_SETTINGS_V2 = "antigravityTether.savedMachineSettings.v2";
 const UDS_WELCOME_TIMEOUT_MS = 5_000;
+const REMOTE_SETTINGS_KEYS: ReadonlyArray<keyof RemoteSettingsUpdate> = [
+  "remoteProxyPort",
+  "tunnelPort",
+  "remoteIdleTimeoutMinutes",
+  "bootQueueTimeoutMs",
+  "autoConfigureHttpProxy",
+];
 
 interface LegacySavedHttpSettingsV1 {
   proxy: string | undefined;
@@ -208,19 +221,6 @@ function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[
     }
   }
   return true;
-}
-
-function splitNoProxyEntries(value: string[] | string | undefined): string[] {
-  if (Array.isArray(value)) {
-    return value.map((e) => e.trim()).filter((e) => e.length > 0);
-  }
-  if (typeof value === "string") {
-    return value
-      .split(",")
-      .map((e) => e.trim())
-      .filter((e) => e.length > 0);
-  }
-  return [];
 }
 
 interface PanelModuleExports {
@@ -444,7 +444,7 @@ class RemoteExtensionController implements vscode.Disposable {
     this.locale = resolveLocale(vscode.env.language);
     this.runtimeConfig = initialConfig;
     const pkgJson = context.extension.packageJSON as { version?: unknown } | undefined;
-    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.2.3";
+    this.extensionVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.2.4";
     this.logger = vscode.window.createOutputChannel("Antigravity Tether (Remote)", { log: true });
     this.logger.info(
       `Activating Antigravity Tether (Remote) v${this.extensionVersion} (windowId=${this.windowId}, proxyPort=${initialConfig.remoteProxyPort}, tunnelPort=${initialConfig.tunnelPort})`,
@@ -498,6 +498,10 @@ class RemoteExtensionController implements vscode.Disposable {
         const msg = err instanceof Error ? err.message : String(err);
         this.logger.error(`Failed to initialize remote daemon: ${msg}`);
         this.syncPanelAndLocalState();
+        if (err instanceof LegacyDaemonConflictError) {
+          this.showLegacyDaemonWarning(err);
+          return;
+        }
         if (err instanceof MultiWindowPortConflictError) {
           void vscode.window.showWarningMessage(msg);
           return;
@@ -527,13 +531,26 @@ class RemoteExtensionController implements vscode.Disposable {
     return this.disposed || this.disabled || gen !== this.lifecycleGeneration;
   }
 
+  private ensureDaemonOptions(cfg: RemoteRuntimeConfig = this.runtimeConfig): EnsureRemoteDaemonOptions {
+    return {
+      remoteProxyPort: cfg.remoteProxyPort,
+      tunnelPort: cfg.tunnelPort,
+      bootQueueTimeoutMs: cfg.bootQueueTimeoutMs,
+      extensionVersion: this.extensionVersion,
+      config: cfg,
+    };
+  }
+
+  private showLegacyDaemonWarning(err: LegacyDaemonConflictError): void {
+    const msg =
+      this.locale === "zh"
+        ? `端口 127.0.0.1:${err.remoteProxyPort} 仍被旧版（<= 0.2.2）守护进程占用（${err.legacySocketPath}）。请结束旧进程或删除该残留套接字后重新加载窗口。`
+        : err.message;
+    void vscode.window.showWarningMessage(msg);
+  }
+
   /**
    * Unified daemon attach shared by `initialize()`, automatic reconnect, and manual reconnect.
-   * - Finding #7 / Convergence #3: Verifies `WELCOME` ports inside `connectToDaemon()` BEFORE any
-   *   side effects; on mismatch, attempts atomic sole-window shutdown & restart (or reports a clear
-   *   multi-window conflict without accepting mismatched ports or looping).
-   * - Finding #5 / Convergence #1: Uses the single unified `convergeMachineSettings()` while
-   *   isolating Machine-settings errors from daemon connectivity.
    */
   private async attachToDaemon(
     gen: number,
@@ -541,12 +558,7 @@ class RemoteExtensionController implements vscode.Disposable {
   ): Promise<EnsureRemoteDaemonResult | null> {
     let bootResult = options?.bootPromise
       ? await options.bootPromise
-      : await ensureRemoteDaemon({
-          remoteProxyPort: this.runtimeConfig.remoteProxyPort,
-          tunnelPort: this.runtimeConfig.tunnelPort,
-          bootQueueTimeoutMs: this.runtimeConfig.bootQueueTimeoutMs,
-          config: this.runtimeConfig,
-        });
+      : await ensureRemoteDaemon(this.ensureDaemonOptions());
     if (this.isStaleGeneration(gen)) {
       return null;
     }
@@ -568,27 +580,28 @@ class RemoteExtensionController implements vscode.Disposable {
         throw err;
       }
 
-      // Finding #3 & #7: Atomically shut down mismatched daemon ONLY if no other window is active
-      const stopped = await this.requestDaemonShutdown("port-mismatch-restart", {
+      // H2 & H3: Atomically shut down mismatched daemon ONLY if sole window; explicitly detach on reject/uncertain
+      const stopOutcome = await this.requestDaemonShutdown("port-mismatch-restart", {
         onlyIfSoleWindow: true,
       });
-      if (!stopped) {
-        throw new MultiWindowPortConflictError(
-          this.locale === "zh"
-            ? `远端端口冲突：另一窗口正在使用端口 ${err.actualProxyPort}/${err.actualTunnelPort}（当前配置为 ${expectedPorts.proxyPort}/${expectedPorts.tunnelPort}），请保持多窗口端口一致或先关闭其它窗口。`
-            : `Remote port conflict: another window is actively using daemon ports ${err.actualProxyPort}/${err.actualTunnelPort} (configured ${expectedPorts.proxyPort}/${expectedPorts.tunnelPort}).`,
+      if (stopOutcome !== "accepted") {
+        this.detachUdsSocket(true);
+        if (stopOutcome === "rejected") {
+          throw new MultiWindowPortConflictError(
+            this.locale === "zh"
+              ? `远端端口冲突：另一窗口正在使用端口 ${err.actualProxyPort}/${err.actualTunnelPort}（当前配置为 ${expectedPorts.proxyPort}/${expectedPorts.tunnelPort}），请保持多窗口端口一致或先关闭其它窗口。`
+              : `Remote port conflict: another window is actively using daemon ports ${err.actualProxyPort}/${err.actualTunnelPort} (configured ${expectedPorts.proxyPort}/${expectedPorts.tunnelPort}).`,
+          );
+        }
+        throw new Error(
+          `Unable to confirm shutdown of mismatched daemon on ${err.actualProxyPort}/${err.actualTunnelPort}`,
         );
       }
       if (this.isStaleGeneration(gen)) {
         return null;
       }
 
-      bootResult = await ensureRemoteDaemon({
-        remoteProxyPort: expectedPorts.proxyPort,
-        tunnelPort: expectedPorts.tunnelPort,
-        bootQueueTimeoutMs: this.runtimeConfig.bootQueueTimeoutMs,
-        config: this.runtimeConfig,
-      });
+      bootResult = await ensureRemoteDaemon(this.ensureDaemonOptions());
       if (this.isStaleGeneration(gen)) {
         return null;
       }
@@ -608,65 +621,75 @@ class RemoteExtensionController implements vscode.Disposable {
       return null;
     }
 
-    const needsConvergence =
-      !this.machineSettingsConverged ||
-      (!this.runtimeConfig.autoConfigureHttpProxy && this.hasManagedMachineSettings());
-    if (needsConvergence) {
-      try {
-        await this.convergeMachineSettings();
-      } catch (err) {
-        this.machineSettingsConverged = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        this.logger.error(`Failed to converge Machine proxy settings (keeping active daemon): ${msg}`);
-        this.syncPanelAndLocalState();
-      }
-    }
-
+    await this.convergeMachineSettings({ isolateErrors: true });
     return bootResult;
   }
 
   /**
-   * Convergence #1 & Finding #5: Single unified ownership-aware Machine convergence used across
-   * startup, reconnect, Settings edits, Panel save, and port reconfiguration.
+   * Single unified ownership-aware Machine convergence used across startup, reconnect,
+   * Settings edits, Panel save, and port reconfiguration.
    */
   private async convergeMachineSettings(options?: {
     prevProxyPort?: number;
     prevTunnelPort?: number;
+    force?: boolean;
+    isolateErrors?: boolean;
   }): Promise<void> {
-    const prevProxyPort = options?.prevProxyPort ?? this.runtimeConfig.remoteProxyPort;
-    const prevTunnelPort = options?.prevTunnelPort ?? this.runtimeConfig.tunnelPort;
-
-    if (!this.runtimeConfig.autoConfigureHttpProxy) {
-      if (this.hasManagedMachineSettings()) {
-        await this.restoreMachineSettings({ remoteProxyPort: prevProxyPort });
-      }
-      this.machineSettingsConverged = true;
+    const needed =
+      Boolean(options?.force) ||
+      !this.machineSettingsConverged ||
+      (!this.runtimeConfig.autoConfigureHttpProxy && this.hasManagedMachineSettings());
+    if (!needed) {
       return;
     }
 
-    if (prevTunnelPort !== this.runtimeConfig.tunnelPort) {
-      await this.retirePortAttribute(String(prevTunnelPort));
+    const prevProxyPort = options?.prevProxyPort ?? this.runtimeConfig.remoteProxyPort;
+    const prevTunnelPort = options?.prevTunnelPort ?? this.runtimeConfig.tunnelPort;
+    try {
+      if (!this.runtimeConfig.autoConfigureHttpProxy) {
+        if (this.hasManagedMachineSettings()) {
+          await this.restoreMachineSettings({ remoteProxyPort: prevProxyPort });
+        }
+        this.machineSettingsConverged = true;
+        return;
+      }
+
+      if (prevTunnelPort !== this.runtimeConfig.tunnelPort) {
+        await this.retirePortAttribute(String(prevTunnelPort));
+      }
+      await this.configureMachineSettings();
+      this.machineSettingsConverged = true;
+    } catch (err) {
+      this.machineSettingsConverged = false;
+      this.syncPanelAndLocalState();
+      if (!options?.isolateErrors) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to converge Machine proxy settings (keeping active daemon): ${msg}`);
     }
-    await this.configureMachineSettings();
-    this.machineSettingsConverged = true;
   }
 
   /**
-   * Finding #3: Requests daemon shutdown over UDS.
-   * When `onlyIfSoleWindow: true`, uses atomic `onlyIfSoleWindowId` IPC so another active window's
-   * daemon is NEVER killed; if rejected (`accepted === false`), detaches ONLY this window's UDS socket.
-   * Unconditional shutdown (`onlyIfSoleWindow` omitted/false) is reserved strictly for `user-disabled`.
+   * H2 & M1: Requests daemon shutdown over UDS with tri-state result (`"accepted" | "rejected" | "uncertain"`).
+   * - When `onlyIfSoleWindow: true` and rejected or uncertain, NEVER detaches or destroys `this.udsSocket`
+   *   so the active Leader, UDS, and MuxStreams remain 100% uninterrupted!
+   * - Unconditional shutdown (`onlyIfSoleWindow` omitted/false) is reserved strictly for `user-disabled`.
    */
   private async requestDaemonShutdown(
     reason: string,
     options?: { onlyIfSoleWindow?: boolean },
-  ): Promise<boolean> {
+  ): Promise<"accepted" | "rejected" | "uncertain"> {
     const sock = this.udsSocket;
     if (!sock || sock.destroyed) {
-      this.detachUdsSocket(true);
-      return true;
+      if (!options?.onlyIfSoleWindow) {
+        this.detachUdsSocket(true);
+        return "accepted";
+      }
+      return "uncertain";
     }
 
+    let socketClosed = false;
     const closedPromise = new Promise<void>((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -677,58 +700,67 @@ class RemoteExtensionController implements vscode.Disposable {
       };
       const timer = setTimeout(done, 500);
       timer.unref?.();
-      sock.once("close", done);
+      sock.once("close", () => {
+        socketClosed = true;
+        done();
+      });
     });
 
-    if (options?.onlyIfSoleWindow) {
-      let accepted = true;
-      try {
-        const reply = await this.sendDaemonRequest(
-          {
-            type: "SHUTDOWN",
-            reason,
-            onlyIfSoleWindowId: this.windowId,
-          },
-          1_500,
-        );
-        if (reply.type === "SHUTDOWN_RESULT" && !reply.accepted) {
-          accepted = false;
-        }
-      } catch {
-        // Socket closed while shutting down — treat as accepted if socket is already closing/closed
-        accepted = true;
-      }
-
-      if (!accepted) {
-        this.logger.warn(
-          `Daemon refused sole-window shutdown (reason=${reason}): another window is active; detaching UDS only`,
-        );
-        this.detachUdsSocket(true);
-        return false;
-      }
-
+    const finalizeAcceptedClose = async (): Promise<"accepted"> => {
       this.detachUdsSocket(false);
       await closedPromise;
       if (!sock.destroyed) {
         sock.destroy();
       }
       await delay(50);
-      return true;
+      return "accepted";
+    };
+
+    if (options?.onlyIfSoleWindow) {
+      try {
+        const reply = await this.sendDaemonRequest(
+          { type: "SHUTDOWN", reason, onlyIfSoleWindowId: this.windowId },
+          1_500,
+        );
+        if (reply.type === "SHUTDOWN_RESULT") {
+          if (!reply.accepted) {
+            this.logger.warn(
+              `Daemon refused sole-window shutdown (reason=${reason}): another window is active; preserving connection`,
+            );
+            return "rejected";
+          }
+          return finalizeAcceptedClose();
+        }
+        this.logger.warn(
+          `Unexpected reply to sole-window SHUTDOWN (type=${reply.type}, reason=${reason}); treating as uncertain`,
+        );
+        return "uncertain";
+      } catch {
+        if (!socketClosed && !sock.destroyed) {
+          this.logger.warn(
+            `Timed out waiting for sole-window SHUTDOWN_RESULT (reason=${reason}); preserving connection`,
+          );
+          return "uncertain";
+        }
+        await closedPromise;
+        await delay(50);
+        if (this.socketPath) {
+          try {
+            if (!(await probeDaemonSocket(this.socketPath, 150))) {
+              this.detachUdsSocket(true);
+              return "accepted";
+            }
+          } catch {
+            // Probe error cannot confirm shutdown
+          }
+        }
+        return "uncertain";
+      }
     }
 
-    sendNdjson(sock, {
-      type: "SHUTDOWN",
-      reason,
-    } satisfies RemoteExtToDaemonMessage);
+    sendNdjson(sock, { type: "SHUTDOWN", reason } satisfies RemoteExtToDaemonMessage);
     sock.end();
-    this.detachUdsSocket(false);
-
-    await closedPromise;
-    if (!sock.destroyed) {
-      sock.destroy();
-    }
-    await delay(50);
-    return true;
+    return finalizeAcceptedClose();
   }
 
   private stopTimers(): void {
@@ -872,10 +904,13 @@ class RemoteExtensionController implements vscode.Disposable {
     const legacyNoProxy = Array.isArray(legacyV1.noProxy)
       ? [...legacyV1.noProxy]
       : legacyV1.noProxy;
-    const currentNoProxyEntries = splitNoProxyEntries(
+    const currentNoProxyEntries = mergeNoProxyEntries(
       noProxyInspect?.globalValue as string[] | string | undefined,
+      [],
+    ).merged;
+    const origNoProxyLower = new Set(
+      mergeNoProxyEntries(legacyNoProxy, []).merged.map((e) => e.toLowerCase()),
     );
-    const origNoProxyLower = new Set(splitNoProxyEntries(legacyNoProxy).map((e) => e.toLowerCase()));
     const defaultLowerMap = new Map(DEFAULT_NO_PROXY.map((d) => [d.toLowerCase(), d]));
     const migratedAddedEntries: string[] = [];
     const seenAdded = new Set<string>();
@@ -974,16 +1009,15 @@ class RemoteExtensionController implements vscode.Disposable {
       await this.context.globalState.update(STATE_KEY_SAVED_MACHINE_SETTINGS_V2, saved);
     }
 
-    // Finding #6: Re-read fresh `http.noProxy` right before merging & writing so concurrent
-    // user/extension edits during earlier awaits are never overwritten.
+    // M3: Persist newly added DEFAULT_NO_PROXY entries via shared `mergeNoProxyEntries`, then
+    // re-inspect fresh `http.noProxy` right AFTER globalState persist so concurrent additions survive!
     const freshNoProxyRaw = httpCfg.inspect<string[] | string>("noProxy")?.globalValue;
-    const freshNoProxyEntries = splitNoProxyEntries(freshNoProxyRaw);
-    const freshNoProxyLower = new Set(freshNoProxyEntries.map((e) => e.toLowerCase()));
+    const { added: newlyAddedNoProxy } = mergeNoProxyEntries(freshNoProxyRaw, DEFAULT_NO_PROXY);
     const addedSet = new Set(saved.noProxy.addedEntries.map((e) => e.toLowerCase()));
     let addedEntriesChanged = false;
-    for (const reqEntry of DEFAULT_NO_PROXY) {
+    for (const reqEntry of newlyAddedNoProxy) {
       const lower = reqEntry.toLowerCase();
-      if (!freshNoProxyLower.has(lower) && !addedSet.has(lower)) {
+      if (!addedSet.has(lower)) {
         saved.noProxy.addedEntries.push(reqEntry);
         addedSet.add(lower);
         addedEntriesChanged = true;
@@ -993,18 +1027,23 @@ class RemoteExtensionController implements vscode.Disposable {
       await this.context.globalState.update(STATE_KEY_SAVED_MACHINE_SETTINGS_V2, saved);
     }
 
-    const mergedNoProxyList = mergeNoProxy(freshNoProxyEntries.join(","), DEFAULT_NO_PROXY)
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
-    const currentNoProxyArray = Array.isArray(freshNoProxyRaw) ? freshNoProxyRaw : undefined;
+    const latestNoProxyRaw = httpCfg.inspect<string[] | string>("noProxy")?.globalValue;
+    const { merged: mergedNoProxyList } = mergeNoProxyEntries(latestNoProxyRaw, DEFAULT_NO_PROXY);
+    const currentNoProxyArray = Array.isArray(latestNoProxyRaw) ? latestNoProxyRaw : undefined;
     if (!stringArraysEqual(currentNoProxyArray, mergedNoProxyList)) {
       await httpCfg.update("noProxy", mergedNoProxyList, vscode.ConfigurationTarget.Global);
       this.logger.info(`Updated Machine http.noProxy (${mergedNoProxyList.length} entries)`);
     }
 
-    // Finding #6: Re-read fresh `remote.portsAttributes` IMMEDIATELY before merging ONLY `[portKey]`'s
-    // `label` & `onAutoForward` fields so concurrent additions (e.g. another port) are never lost.
+    // M5: Retire any stale tracked `portsAttributes` keys (e.g. after offline tunnelPort edit)
+    for (const staleKey of Object.keys(saved.portAttributes)) {
+      if (staleKey !== portKey) {
+        await this.retirePortAttribute(staleKey);
+        delete saved.portAttributes[staleKey];
+      }
+    }
+
+    // Re-read fresh `remote.portsAttributes` right before merging ONLY `[portKey]`'s fields
     const freshGlobalAttrsRaw = remoteCfg.inspect<Record<string, unknown>>("portsAttributes")?.globalValue;
     const freshGlobalAttrs = isRecord(freshGlobalAttrsRaw) ? freshGlobalAttrsRaw : undefined;
     if (!saved.portAttributes[portKey]) {
@@ -1021,20 +1060,15 @@ class RemoteExtensionController implements vscode.Disposable {
     }
     await this.context.globalState.update(STATE_KEY_SAVED_MACHINE_SETTINGS_V2, saved);
 
-    const currentPortAttr =
-      freshGlobalAttrs && isRecord(freshGlobalAttrs[portKey]) ? freshGlobalAttrs[portKey] : null;
+    const latestGlobalAttrsRaw =
+      remoteCfg.inspect<Record<string, unknown>>("portsAttributes")?.globalValue;
+    const latestGlobalAttrs = isRecord(latestGlobalAttrsRaw) ? latestGlobalAttrsRaw : undefined;
+    const latestPortAttr =
+      latestGlobalAttrs && isRecord(latestGlobalAttrs[portKey]) ? latestGlobalAttrs[portKey] : null;
     if (
-      currentPortAttr?.["label"] !== TUNNEL_PORT_LABEL ||
-      currentPortAttr?.["onAutoForward"] !== "silent"
+      latestPortAttr?.["label"] !== TUNNEL_PORT_LABEL ||
+      latestPortAttr?.["onAutoForward"] !== "silent"
     ) {
-      // Re-inspect once more right after globalState persist before updating portsAttributes
-      const latestGlobalAttrsRaw =
-        remoteCfg.inspect<Record<string, unknown>>("portsAttributes")?.globalValue;
-      const latestGlobalAttrs = isRecord(latestGlobalAttrsRaw) ? latestGlobalAttrsRaw : undefined;
-      const latestPortAttr =
-        latestGlobalAttrs && isRecord(latestGlobalAttrs[portKey])
-          ? latestGlobalAttrs[portKey]
-          : null;
       const updatedAttrs: Record<string, unknown> = {
         ...(latestGlobalAttrs ?? {}),
         [portKey]: {
@@ -1123,14 +1157,14 @@ class RemoteExtensionController implements vscode.Disposable {
       );
     }
 
-    // 2. Preserve any user-added http.noProxy entries by removing ONLY what Tether added
+    // 2. M3: Preserve user-added http.noProxy entries by removing ONLY what Tether tracked in addedEntries
     const currentNoProxy = httpCfg.inspect<string[] | string>("noProxy")?.globalValue;
     if (saved.noProxy.addedEntries.length > 0 && currentNoProxy !== undefined) {
       const addedLower = new Set(saved.noProxy.addedEntries.map((e) => e.toLowerCase()));
-      const remaining = splitNoProxyEntries(currentNoProxy).filter(
+      const remaining = mergeNoProxyEntries(currentNoProxy, []).merged.filter(
         (e) => !addedLower.has(e.toLowerCase()),
       );
-      const origEntries = splitNoProxyEntries(saved.noProxy.original);
+      const origEntries = mergeNoProxyEntries(saved.noProxy.original, []).merged;
       if (stringArraysEqual(remaining, origEntries)) {
         await httpCfg.update(
           "noProxy",
@@ -1144,15 +1178,6 @@ class RemoteExtensionController implements vscode.Disposable {
           vscode.ConfigurationTarget.Global,
         );
       }
-    } else if (!saved.noProxy.existed && currentNoProxy !== undefined) {
-      const remaining = splitNoProxyEntries(currentNoProxy).filter(
-        (e) => !DEFAULT_NO_PROXY.some((d) => d.toLowerCase() === e.toLowerCase()),
-      );
-      await httpCfg.update(
-        "noProxy",
-        remaining.length > 0 ? remaining : undefined,
-        vscode.ConfigurationTarget.Global,
-      );
     }
 
     // 3. Field-level restoration of tracked remote.portsAttributes entries from globalValue ONLY
@@ -1262,8 +1287,6 @@ class RemoteExtensionController implements vscode.Disposable {
                 );
                 return;
               }
-              this.activeDaemonProxyPort = msg.proxyPort;
-              this.activeDaemonTunnelPort = msg.tunnelPort;
               this.handleDaemonMessage(msg);
               resolve(msg);
               return;
@@ -1295,6 +1318,8 @@ class RemoteExtensionController implements vscode.Disposable {
           extensionPath: this.context.extensionPath,
           extensionVersion: this.extensionVersion,
           protocolVersion: PROTOCOL_VERSION,
+          expectedProxyPort: expectedPorts.proxyPort,
+          expectedTunnelPort: expectedPorts.tunnelPort,
           config: this.runtimeConfig,
         };
         sendNdjson(socket, helloMsg);
@@ -1389,6 +1414,12 @@ class RemoteExtensionController implements vscode.Disposable {
         try {
           await this.attachToDaemon(gen);
         } catch (err) {
+          if (err instanceof LegacyDaemonConflictError) {
+            this.logger.warn(err.message);
+            this.showLegacyDaemonWarning(err);
+            this.syncPanelAndLocalState();
+            return;
+          }
           if (err instanceof MultiWindowPortConflictError) {
             this.logger.warn(err.message);
             this.syncPanelAndLocalState();
@@ -1404,27 +1435,15 @@ class RemoteExtensionController implements vscode.Disposable {
   }
 
   private forwardDaemonLog(level: LogLevel, message: string): void {
-    const line = `[daemon] ${message}`;
-    switch (level) {
-      case "debug":
-        this.logger.debug(line);
-        break;
-      case "info":
-        this.logger.info(line);
-        break;
-      case "warn":
-        this.logger.warn(line);
-        break;
-      case "error":
-        this.logger.error(line);
-        break;
-    }
+    this.logger[level](`[daemon] ${message}`);
   }
 
   private handleDaemonMessage(msg: DaemonToRemoteExtMessage): void {
+    let matchedPending = false;
     if ("requestId" in msg && typeof msg.requestId === "string") {
       const pending = this.pendingRequests.get(msg.requestId);
       if (pending) {
+        matchedPending = true;
         this.pendingRequests.delete(msg.requestId);
         clearTimeout(pending.timer);
         pending.resolve(msg);
@@ -1455,8 +1474,12 @@ class RemoteExtensionController implements vscode.Disposable {
         );
         if (msg.role === "leader" && msg.tokenHex) {
           this.activeTokenHex = msg.tokenHex;
-          const tunnelPort = this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort;
-          void this.establishReverseTunnel(tunnelPort, msg.tokenHex);
+          // L1: Only unsolicited daemon pushes trigger establishReverseTunnel here; matched
+          // CLAIM_LEADER callers (reconnectTunnel / auth refresh) own their single await call!
+          if (!matchedPending) {
+            const tunnelPort = this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort;
+            void this.establishReverseTunnel(tunnelPort, msg.tokenHex);
+          }
         } else if (msg.role === "standby") {
           this.activeTokenHex = "";
         }
@@ -1797,26 +1820,14 @@ class RemoteExtensionController implements vscode.Disposable {
     }
   }
 
-  /**
-   * Finding #4: Diffs against actual persisted VS Code settings (`inspect().globalValue` / `get()`)
-   * instead of in-memory `prevConfig`, recording per-key `{ existed, globalValue }` so rollback
-   * restores `undefined` for previously-unset keys and catches disk drift.
-   */
   private async writeChangedRemoteSettings(
     to: RemoteSettingsUpdate,
   ): Promise<WrittenSettingSnapshot[]> {
-    const keys: Array<keyof RemoteSettingsUpdate> = [
-      "remoteProxyPort",
-      "tunnelPort",
-      "remoteIdleTimeoutMinutes",
-      "bootQueueTimeoutMs",
-      "autoConfigureHttpProxy",
-    ];
     const written: WrittenSettingSnapshot[] = [];
-    await this.runWithSuppressedConfigEvents(async () => {
-      const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      try {
-        for (const key of keys) {
+    try {
+      await this.runWithSuppressedConfigEvents(async () => {
+        const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        for (const key of REMOTE_SETTINGS_KEYS) {
           const inspected = cfg.inspect<unknown>(key);
           const existed = inspected?.globalValue !== undefined;
           const currentEffective = existed ? inspected.globalValue : cfg.get<unknown>(key);
@@ -1826,49 +1837,59 @@ class RemoteExtensionController implements vscode.Disposable {
           await cfg.update(key, to[key], vscode.ConfigurationTarget.Global);
           written.push({ key, existed, globalValue: inspected?.globalValue });
         }
-      } catch (err) {
-        for (let i = written.length - 1; i >= 0; i -= 1) {
-          const item = written[i]!;
-          try {
-            await cfg.update(
-              item.key,
-              item.existed ? item.globalValue : undefined,
-              vscode.ConfigurationTarget.Global,
-            );
-          } catch {
-            // Best-effort revert of already-written keys
-          }
-        }
-        throw err;
-      }
-    });
+      });
+    } catch (err) {
+      await this.rollbackWrittenRemoteSettings(written);
+      throw err;
+    }
     return written;
   }
 
+  /**
+   * M2: Unified reverse per-key rollback over either recorded `written` snapshots (restoring
+   * `undefined` for previously-unset keys) or a disk-diff against `fallbackTarget`.
+   */
   private async rollbackWrittenRemoteSettings(
-    written: readonly WrittenSettingSnapshot[],
-  ): Promise<void> {
-    if (written.length === 0) {
-      return;
+    written: readonly WrittenSettingSnapshot[] | undefined,
+    fallbackTarget?: RemoteSettingsUpdate,
+  ): Promise<{ failedKeys: string[] }> {
+    const failedKeys: string[] = [];
+    const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    const items: WrittenSettingSnapshot[] =
+      written !== undefined
+        ? [...written]
+        : fallbackTarget
+          ? REMOTE_SETTINGS_KEYS.flatMap((key) => {
+              const inspected = cfg.inspect<unknown>(key);
+              const cur = inspected?.globalValue !== undefined ? inspected.globalValue : cfg.get<unknown>(key);
+              return cur === fallbackTarget[key]
+                ? []
+                : [{ key, existed: true, globalValue: fallbackTarget[key] }];
+            })
+          : [];
+    if (items.length === 0) {
+      return { failedKeys };
     }
     await this.runWithSuppressedConfigEvents(async () => {
-      const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      for (let i = written.length - 1; i >= 0; i -= 1) {
-        const item = written[i]!;
-        await cfg.update(
-          item.key,
-          item.existed ? item.globalValue : undefined,
-          vscode.ConfigurationTarget.Global,
-        );
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const item = items[i]!;
+        try {
+          await cfg.update(
+            item.key,
+            item.existed ? item.globalValue : undefined,
+            vscode.ConfigurationTarget.Global,
+          );
+        } catch (err) {
+          failedKeys.push(item.key);
+          this.logger.error(
+            `Failed to roll back setting ${item.key}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     });
+    return { failedKeys };
   }
 
-  /**
-   * Findings #4, #5 & Convergence #2: Keeps `this.runtimeConfig` aligned with persisted user intent,
-   * pushes `UPDATE_CONFIG` to the daemon, and ONLY invokes Machine convergence when a Machine-owned
-   * setting changed, convergence is pending, or managed settings still need cleanup on `false`.
-   */
   private async applyNonPortConfigUpdate(
     nextConfig: RemoteRuntimeConfig,
     prevConfig: RemoteRuntimeConfig,
@@ -1889,23 +1910,12 @@ class RemoteExtensionController implements vscode.Disposable {
       nextConfig.remoteProxyPort !== prevConfig.remoteProxyPort ||
       nextConfig.tunnelPort !== prevConfig.tunnelPort ||
       nextConfig.autoConfigureHttpProxy !== prevConfig.autoConfigureHttpProxy;
-    const needsMachineConvergence =
-      machineSettingChanged ||
-      !this.machineSettingsConverged ||
-      (!nextConfig.autoConfigureHttpProxy && this.hasManagedMachineSettings());
 
-    if (needsMachineConvergence) {
-      try {
-        await this.convergeMachineSettings({
-          prevProxyPort: activeProxy,
-          prevTunnelPort: activeTunnel,
-        });
-      } catch (err) {
-        this.machineSettingsConverged = false;
-        this.syncPanelAndLocalState();
-        throw err;
-      }
-    }
+    await this.convergeMachineSettings({
+      prevProxyPort: activeProxy,
+      prevTunnelPort: activeTunnel,
+      force: machineSettingChanged,
+    });
 
     if (this.isStaleGeneration(gen)) {
       return;
@@ -1921,30 +1931,56 @@ class RemoteExtensionController implements vscode.Disposable {
   ): Promise<void> {
     const prevProxyPort = this.activeDaemonProxyPort ?? prevConfig.remoteProxyPort;
     const prevTunnelPort = this.activeDaemonTunnelPort ?? prevConfig.tunnelPort;
+    const restoredConfig: RemoteRuntimeConfig = {
+      ...prevConfig,
+      remoteProxyPort: prevProxyPort,
+      tunnelPort: prevTunnelPort,
+    };
 
     this.logger.info(
       `Reconfiguring remote daemon ports (${prevProxyPort}/${prevTunnelPort} -> ${nextConfig.remoteProxyPort}/${nextConfig.tunnelPort})`,
     );
 
+    // H2 & M1: Request atomic sole-window shutdown BEFORE touching network/tunnel/runtimeConfig.
+    // On "rejected" or "uncertain", keep existing UDS, Leader & MuxStreams 100% uninterrupted!
+    const stopOutcome = await this.requestDaemonShutdown("port-reconfigure", {
+      onlyIfSoleWindow: true,
+    });
+    if (stopOutcome !== "accepted") {
+      const { failedKeys } = await this.rollbackWrittenRemoteSettings(
+        writtenSnapshots,
+        restoredConfig,
+      );
+      this.syncPanelAndLocalState();
+      const rollbackSuffix =
+        failedKeys.length > 0
+          ? this.locale === "zh"
+            ? `（部分设置回滚失败：${failedKeys.join(", ")}）`
+            : ` (partial settings rollback failed for: ${failedKeys.join(", ")})`
+          : "";
+      if (stopOutcome === "rejected") {
+        throw new MultiWindowPortConflictError(
+          (this.locale === "zh"
+            ? `无法切换远端端口：另一窗口正在使用当前守护进程（${prevProxyPort}/${prevTunnelPort}）。`
+            : `Cannot switch remote ports while another window is connected to the active daemon (${prevProxyPort}/${prevTunnelPort}).`) +
+            rollbackSuffix,
+        );
+      }
+      throw new Error(
+        (this.locale === "zh"
+          ? `无法确认当前守护进程已安全停止，已中止端口切换（保持 ${prevProxyPort}/${prevTunnelPort}）。`
+          : `Could not confirm current daemon stopped safely; aborted port switch (keeping ${prevProxyPort}/${prevTunnelPort}).`) +
+          rollbackSuffix,
+      );
+    }
+
+    if (this.isStaleGeneration(gen)) {
+      return;
+    }
+
     let machineSettingsTouched = false;
 
     try {
-      // Finding #3: Atomically request shutdown ONLY if no other window is active on the current daemon
-      const stoppedOld = await this.requestDaemonShutdown("port-reconfigure", {
-        onlyIfSoleWindow: true,
-      });
-      if (!stoppedOld) {
-        throw new MultiWindowPortConflictError(
-          this.locale === "zh"
-            ? `无法切换远端端口：另一窗口正在使用当前守护进程（${prevProxyPort}/${prevTunnelPort}）。`
-            : `Cannot switch remote ports while another window is connected to the active daemon (${prevProxyPort}/${prevTunnelPort}).`,
-        );
-      }
-
-      if (this.isStaleGeneration(gen)) {
-        return;
-      }
-
       try {
         await vscode.commands.executeCommand(CMD_LOCAL_DISCONNECT_TUNNEL, {
           remoteWindowId: this.windowId,
@@ -1959,12 +1995,7 @@ class RemoteExtensionController implements vscode.Disposable {
       }
 
       this.runtimeConfig = nextConfig;
-      const bootRes = await ensureRemoteDaemon({
-        remoteProxyPort: nextConfig.remoteProxyPort,
-        tunnelPort: nextConfig.tunnelPort,
-        bootQueueTimeoutMs: nextConfig.bootQueueTimeoutMs,
-        config: nextConfig,
-      });
+      const bootRes = await ensureRemoteDaemon(this.ensureDaemonOptions(nextConfig));
 
       if (this.isStaleGeneration(gen)) {
         return;
@@ -1977,9 +2008,12 @@ class RemoteExtensionController implements vscode.Disposable {
       });
 
       if (this.isStaleGeneration(gen)) {
-        await this.requestDaemonShutdown("port-reconfigure-cancelled", {
+        const cancelOutcome = await this.requestDaemonShutdown("port-reconfigure-cancelled", {
           onlyIfSoleWindow: true,
         });
+        if (cancelOutcome !== "accepted") {
+          this.detachUdsSocket(true);
+        }
         return;
       }
 
@@ -1988,6 +2022,7 @@ class RemoteExtensionController implements vscode.Disposable {
       await this.convergeMachineSettings({
         prevProxyPort,
         prevTunnelPort,
+        force: true,
       });
 
       if (this.isStaleGeneration(gen)) {
@@ -2001,35 +2036,23 @@ class RemoteExtensionController implements vscode.Disposable {
         `Failed to switch daemon to ${nextConfig.remoteProxyPort}/${nextConfig.tunnelPort}: ${msg}; rolling back to ${prevProxyPort}/${prevTunnelPort}`,
       );
 
-      // (1) Finding #3: Never blindly SIGTERM a PID; use atomic sole-window UDS shutdown if connected
       if (this.udsSocket && !this.udsSocket.destroyed) {
-        try {
-          await this.requestDaemonShutdown("port-reconfigure-rollback", {
-            onlyIfSoleWindow: true,
-          });
-        } catch {
+        const rbOutcome = await this.requestDaemonShutdown("port-reconfigure-rollback", {
+          onlyIfSoleWindow: true,
+        });
+        if (rbOutcome !== "accepted") {
           this.detachUdsSocket(true);
         }
       } else {
         this.detachUdsSocket(true);
       }
 
-      const restoredConfig: RemoteRuntimeConfig = {
-        ...prevConfig,
-        remoteProxyPort: prevProxyPort,
-        tunnelPort: prevTunnelPort,
-      };
       this.runtimeConfig = restoredConfig;
 
       // (2) Recover the old daemon FIRST so settings rollback errors can NEVER skip network recovery
       if (!this.isStaleGeneration(gen)) {
         try {
-          const recovered = await ensureRemoteDaemon({
-            remoteProxyPort: prevProxyPort,
-            tunnelPort: prevTunnelPort,
-            bootQueueTimeoutMs: restoredConfig.bootQueueTimeoutMs,
-            config: restoredConfig,
-          });
+          const recovered = await ensureRemoteDaemon(this.ensureDaemonOptions(restoredConfig));
           if (!this.isStaleGeneration(gen)) {
             this.socketPath = recovered.socketPath;
             try {
@@ -2054,35 +2077,28 @@ class RemoteExtensionController implements vscode.Disposable {
         }
       }
 
-      // (3) Finding #4: Independently roll back Tether settings using disk-based diff / exact snapshots
-      try {
-        if (writtenSnapshots !== undefined) {
-          await this.rollbackWrittenRemoteSettings(writtenSnapshots);
-        } else {
-          await this.writeChangedRemoteSettings(restoredConfig);
-        }
-      } catch (cfgRollbackErr) {
-        this.logger.error(
-          `Failed to roll back Tether settings after port switch failure: ${cfgRollbackErr instanceof Error ? cfgRollbackErr.message : String(cfgRollbackErr)}`,
-        );
-      }
+      // (3) M2: Independently roll back ALL Tether settings (per-key catch reports partial failures)
+      const { failedKeys } = await this.rollbackWrittenRemoteSettings(
+        writtenSnapshots,
+        restoredConfig,
+      );
 
       // (4) Independently restore / re-converge Machine settings if touched during failed switch
       if (machineSettingsTouched && !this.isStaleGeneration(gen)) {
-        try {
-          await this.convergeMachineSettings({
-            prevProxyPort: nextConfig.remoteProxyPort,
-            prevTunnelPort: nextConfig.tunnelPort,
-          });
-        } catch (restoreErr) {
-          this.machineSettingsConverged = false;
-          this.logger.error(
-            `Failed to roll back Machine settings after port switch failure: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
-          );
-        }
+        await this.convergeMachineSettings({
+          prevProxyPort: nextConfig.remoteProxyPort,
+          prevTunnelPort: nextConfig.tunnelPort,
+          force: true,
+          isolateErrors: true,
+        });
       }
 
       this.syncPanelAndLocalState();
+      if (failedKeys.length > 0) {
+        throw new Error(
+          `${msg} (partial settings rollback failed for: ${failedKeys.join(", ")})`,
+        );
+      }
       throw err instanceof Error ? err : new Error(msg);
     }
   }
@@ -2124,10 +2140,15 @@ class RemoteExtensionController implements vscode.Disposable {
           await this.reconfigureDaemonPorts(nextConfig, prevConfig, gen);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const partialRollback = msg.includes("partial settings rollback failed") || msg.includes("部分设置回滚失败");
           void vscode.window.showErrorMessage(
-            this.locale === "zh"
-              ? `切换远端端口失败，已回滚至 ${activeProxy}/${activeTunnel}：${msg}`
-              : `Failed to switch remote ports; rolled back to ${activeProxy}/${activeTunnel}: ${msg}`,
+            partialRollback
+              ? this.locale === "zh"
+                ? `切换远端端口失败且部分设置未能回滚：${msg}`
+                : `Failed to switch remote ports and settings rollback was incomplete: ${msg}`
+              : this.locale === "zh"
+                ? `切换远端端口失败，已保持 ${activeProxy}/${activeTunnel}：${msg}`
+                : `Failed to switch remote ports; keeping ${activeProxy}/${activeTunnel}: ${msg}`,
           );
         }
         return;
@@ -2143,81 +2164,53 @@ class RemoteExtensionController implements vscode.Disposable {
     });
   }
 
-  private async toggleProxyAgentTerminal(explicitNext?: boolean): Promise<void> {
+  private async updateLiveConfigSetting<K extends "proxyAgentTerminal" | "routingMode" | "logLevel">(
+    key: K,
+    computeNext: (cfg: vscode.WorkspaceConfiguration) => RemoteRuntimeConfig[K],
+  ): Promise<void> {
     await this.enqueueLifecycle(async () => {
       if (this.disposed) {
         return;
       }
       const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      const current = cfg.get<boolean>("proxyAgentTerminal", DEFAULT_CONFIG.proxyAgentTerminal);
-      const next = typeof explicitNext === "boolean" ? explicitNext : !current;
+      const next = computeNext(cfg);
       await this.runWithSuppressedConfigEvents(async () => {
-        await cfg.update("proxyAgentTerminal", next, vscode.ConfigurationTarget.Global);
+        await cfg.update(key, next, vscode.ConfigurationTarget.Global);
       });
-      this.runtimeConfig.proxyAgentTerminal = next;
-
+      this.runtimeConfig[key] = next;
       if (!this.disabled && this.udsSocket && !this.udsSocket.destroyed) {
         sendNdjson(this.udsSocket, {
           type: "UPDATE_CONFIG",
-          config: { proxyAgentTerminal: next },
+          config: { [key]: next },
         } satisfies RemoteExtToDaemonMessage);
       }
-
       this.syncPanelAndLocalState();
     });
   }
 
-  private async setRoutingMode(explicitNext?: RoutingMode): Promise<void> {
-    await this.enqueueLifecycle(async () => {
-      if (this.disposed) {
-        return;
-      }
-      const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      // Finding #9: Compute toggled mode INSIDE lifecycleChain so concurrent toggles serialize cleanly
+  private toggleProxyAgentTerminal(explicitNext?: boolean): Promise<void> {
+    return this.updateLiveConfigSetting("proxyAgentTerminal", (cfg) =>
+      typeof explicitNext === "boolean"
+        ? explicitNext
+        : !cfg.get<boolean>("proxyAgentTerminal", DEFAULT_CONFIG.proxyAgentTerminal),
+    );
+  }
+
+  private setRoutingMode(explicitNext?: RoutingMode): Promise<void> {
+    return this.updateLiveConfigSetting("routingMode", (cfg) => {
       const current = normalizeRoutingMode(
         cfg.get<string>("routingMode", this.runtimeConfig.routingMode ?? DEFAULT_ROUTING_MODE),
       );
-      const mode: RoutingMode = explicitNext ?? (current === "domain" ? "auto" : "domain");
-      await this.runWithSuppressedConfigEvents(async () => {
-        await cfg.update("routingMode", mode, vscode.ConfigurationTarget.Global);
-      });
-      this.runtimeConfig.routingMode = mode;
-
-      if (!this.disabled && this.udsSocket && !this.udsSocket.destroyed) {
-        sendNdjson(this.udsSocket, {
-          type: "UPDATE_CONFIG",
-          config: { routingMode: mode },
-        } satisfies RemoteExtToDaemonMessage);
-      }
-
-      this.syncPanelAndLocalState();
+      return explicitNext ?? (current === "domain" ? "auto" : "domain");
     });
   }
 
-  private async toggleRoutingMode(): Promise<void> {
-    await this.setRoutingMode();
+  private toggleRoutingMode(): Promise<void> {
+    return this.setRoutingMode();
   }
 
-  private async setLogLevel(level: LogLevel): Promise<void> {
-    await this.enqueueLifecycle(async () => {
-      if (this.disposed) {
-        return;
-      }
-      const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
-      await this.runWithSuppressedConfigEvents(async () => {
-        await cfg.update("logLevel", level, vscode.ConfigurationTarget.Global);
-      });
-      this.runtimeConfig.logLevel = level;
-
-      if (!this.disabled && this.udsSocket && !this.udsSocket.destroyed) {
-        sendNdjson(this.udsSocket, {
-          type: "UPDATE_CONFIG",
-          config: { logLevel: level },
-        } satisfies RemoteExtToDaemonMessage);
-      }
-
-      this.syncPanelAndLocalState();
-    });
+  private setLogLevel(level: LogLevel): Promise<void> {
+    return this.updateLiveConfigSetting("logLevel", () => level);
   }
 
   private async saveRemoteSettings(
@@ -2299,19 +2292,7 @@ class RemoteExtensionController implements vscode.Disposable {
         return;
       }
 
-      const needsConvergence =
-        !this.machineSettingsConverged ||
-        (!this.runtimeConfig.autoConfigureHttpProxy && this.hasManagedMachineSettings());
-      if (needsConvergence) {
-        try {
-          await this.convergeMachineSettings();
-        } catch (err) {
-          this.machineSettingsConverged = false;
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.error(`Failed to converge Machine proxy settings on reconnect: ${msg}`);
-          this.syncPanelAndLocalState();
-        }
-      }
+      await this.convergeMachineSettings({ isolateErrors: true });
       if (this.isStaleGeneration(gen)) {
         return;
       }
@@ -2718,10 +2699,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // 0-await synchronous early bind FIRST before any async work or heavy VS Code API calls!
   const initialConfig = readRuntimeConfig();
+  const pkgJson = context.extension.packageJSON as { version?: unknown } | undefined;
+  const extVersion = typeof pkgJson?.version === "string" ? pkgJson.version : "0.2.4";
   const daemonBootPromise = ensureRemoteDaemon({
     remoteProxyPort: initialConfig.remoteProxyPort,
     tunnelPort: initialConfig.tunnelPort,
     bootQueueTimeoutMs: initialConfig.bootQueueTimeoutMs,
+    extensionVersion: extVersion,
     config: initialConfig,
   });
 

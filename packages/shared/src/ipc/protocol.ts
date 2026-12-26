@@ -189,15 +189,19 @@ export function sendNdjsonAsync(socket: Writable, msg: unknown): Promise<void> {
 // Remote Extension <-> Remote Tether Daemon (Unix Domain Socket NDJSON)
 // ============================================================================
 
+export interface RemoteHelloMessage {
+  type: "HELLO";
+  requestId?: string;
+  windowId: string;
+  pid: number;
+  protocolVersion: number;
+  config?: Partial<RemoteRuntimeConfig>;
+  expectedProxyPort?: number;
+  expectedTunnelPort?: number;
+}
+
 export type RemoteExtToDaemonMessage =
-  | {
-      type: "HELLO";
-      requestId?: string;
-      windowId: string;
-      pid: number;
-      protocolVersion: number;
-      config?: Partial<RemoteRuntimeConfig>;
-    }
+  | RemoteHelloMessage
   | {
       type: "UPDATE_CONFIG";
       requestId?: string;

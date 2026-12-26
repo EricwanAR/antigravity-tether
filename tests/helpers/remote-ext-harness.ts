@@ -1,9 +1,34 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import Module from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { LocalProxyConfig, LocalWorkerStatus } from "../../packages/shared/src/index.ts";
+
+function cloneValue<T>(value: T): T {
+  return value === undefined ? value : structuredClone(value);
+}
+
+function loadManifestConfigDefaults(): Record<string, unknown> {
+  const manifestPath = resolve("packages/remote/package.json");
+  const pkg = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    contributes?: {
+      configuration?: {
+        properties?: Record<string, { default?: unknown }>;
+      };
+    };
+  };
+  const props = pkg.contributes?.configuration?.properties ?? {};
+  const defaults: Record<string, unknown> = {};
+  for (const [key, spec] of Object.entries(props)) {
+    if (Object.prototype.hasOwnProperty.call(spec, "default")) {
+      defaults[key] = spec.default;
+    }
+  }
+  return defaults;
+}
+
+const REMOTE_MANIFEST_DEFAULTS = loadManifestConfigDefaults();
 
 export interface HarnessPanelBridge {
   onSaveRemoteSettings(settings: {
@@ -206,8 +231,10 @@ export function createRemoteExtensionHarness(
 ): HarnessEnv {
   const ownedTmpDir = options?.tmpDir === undefined;
   const tmpDir = options?.tmpDir ?? mkdtempSync(join(tmpdir(), "at-ext-harness-"));
-  const globalCfg: Record<string, unknown> = { ...initialCfg };
-  const globalStateMap = new Map<string, unknown>(options?.initialState ?? []);
+  const globalCfg: Record<string, unknown> = cloneValue({ ...initialCfg });
+  const globalStateMap = new Map<string, unknown>(
+    (options?.initialState ?? []).map(([k, v]) => [k, cloneValue(v)]),
+  );
   const commands = new Map<string, (...args: unknown[]) => unknown>();
   const cfgListeners: Array<(ev: { affectsConfiguration(s: string): boolean }) => void> = [];
   const connectTunnelCalls: Array<Record<string, unknown>> = [];
@@ -284,22 +311,34 @@ export function createRemoteExtensionHarness(
       getConfiguration: (section: string) => ({
         get: (k: string, def?: unknown) => {
           const full = `${section}.${k}`;
-          return full in globalCfg ? globalCfg[full] : def;
+          if (full in globalCfg) {
+            return cloneValue(globalCfg[full]);
+          }
+          if (full in REMOTE_MANIFEST_DEFAULTS) {
+            return cloneValue(REMOTE_MANIFEST_DEFAULTS[full]);
+          }
+          return def;
         },
         inspect: (k: string) => {
           const full = `${section}.${k}`;
           hooks.onInspect?.(full, globalCfg);
-          return { globalValue: globalCfg[full] };
+          return {
+            globalValue: full in globalCfg ? cloneValue(globalCfg[full]) : undefined,
+            defaultValue:
+              full in REMOTE_MANIFEST_DEFAULTS
+                ? cloneValue(REMOTE_MANIFEST_DEFAULTS[full])
+                : undefined,
+          };
         },
         update: async (k: string, val: unknown) => {
           const full = `${section}.${k}`;
           if (hooks.onConfigUpdate) {
-            await hooks.onConfigUpdate(full, val, globalCfg);
+            await hooks.onConfigUpdate(full, cloneValue(val), globalCfg);
           }
           if (val === undefined) {
             delete globalCfg[full];
           } else {
-            globalCfg[full] = val;
+            globalCfg[full] = cloneValue(val);
           }
           for (const cb of cfgListeners) {
             cb({ affectsConfiguration: (s) => full.startsWith(s) });
@@ -318,15 +357,16 @@ export function createRemoteExtensionHarness(
     extension: { packageJSON: { version: options?.version ?? "0.2.4" } },
     subscriptions: [],
     globalState: {
-      get: (k) => globalStateMap.get(k),
+      get: (k) => cloneValue(globalStateMap.get(k)),
       update: async (k, v) => {
+        const snapshot = cloneValue(v);
         if (hooks.onStateUpdate) {
-          await hooks.onStateUpdate(k, v);
+          await hooks.onStateUpdate(k, snapshot);
         }
-        if (v === undefined) {
+        if (snapshot === undefined) {
           globalStateMap.delete(k);
         } else {
-          globalStateMap.set(k, v);
+          globalStateMap.set(k, snapshot);
         }
       },
     },

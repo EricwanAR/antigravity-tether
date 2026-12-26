@@ -640,18 +640,22 @@ describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3) & self-re
       }
     }
 
-    // H1 + L1: Previously-connected Window A loses daemon -> Window B starts P/T2 -> A reconnects & hits conflict
-    // -> A recovers via Panel (opened AFTER envB.activate(), testing L1!) AND via IDE Settings!
+    // H1 + L1: Previously-connected Window A (with autoConfigureHttpProxy: true!) loses daemon ->
+    // Window B starts P1/T2 -> A reconnects & hits conflict -> A switches to fresh P2/T3 via Panel
+    // (opened AFTER envB.activate(), testing L1!) AND via IDE Settings -> MUST converge http.proxy
+    // AND remote.portsAttributes to the new ports and retire stale T1!
     for (const recoveryPath of ["panel", "settings"] as const) {
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
       const t2 = await allocFreePort();
+      const pNew = await allocFreePort();
+      const tNew = await allocFreePort();
       const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-      const managedSock = getDaemonSocketPath(uid, p1);
+      const managedSock1 = getDaemonSocketPath(uid, p1);
       const envA = createRemoteExtensionHarness({
         "antigravityTether.remoteProxyPort": p1,
         "antigravityTether.tunnelPort": t1,
-        "antigravityTether.autoConfigureHttpProxy": false,
+        "antigravityTether.autoConfigureHttpProxy": true,
       });
       const envB = createRemoteExtensionHarness({
         "antigravityTether.remoteProxyPort": p1,
@@ -659,56 +663,75 @@ describe("v0.2.4 Suite 3 — WELCOME port conflict zero-pollution (H3) & self-re
         "antigravityTether.autoConfigureHttpProxy": false,
       });
       try {
-        // 1. Window A connects cleanly to P/T1 (establishes historical activeDaemonProxyPort/TunnelPort)
+        // 1. Window A connects cleanly to P1/T1 and converges Machine http.proxy & portsAttributes[T1]
         envA.activate();
-        assert.equal(await waitUntil(() => envA.connectTunnelCalls.length >= 1), true);
+        assert.equal(
+          await waitUntil(() => {
+            const attrs = envA.globalCfg["remote.portsAttributes"] as Record<string, unknown> | undefined;
+            return (
+              envA.connectTunnelCalls.length >= 1 &&
+              envA.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}` &&
+              Boolean(attrs && attrs[String(t1)])
+            );
+          }),
+          true,
+        );
 
-        // 2. Shut down the P/T1 daemon cleanly (non-user-disabled) so Window A drops & schedules 1s reconnect
-        const stopper = await connectUds(managedSock);
+        // 2. Shut down the P1/T1 daemon cleanly (non-user-disabled) so Window A drops & schedules 1s reconnect
+        const stopper = await connectUds(managedSock1);
         sendNdjson(stopper.socket, { type: "SHUTDOWN", reason: "replace-daemon" });
         stopper.socket.end();
         assert.equal(await waitUntil(async () => !(await isPortOpen(p1))), true);
 
-        // 3. Window B starts a replacement daemon on P/T2 BEFORE Window A's reconnect finishes
+        // 3. Window B starts a replacement daemon on P1/T2 BEFORE Window A's reconnect finishes
         envB.activate();
         assert.equal(await waitUntil(() => envB.connectTunnelCalls.length >= 1), true);
 
-        // 4. Wait until Window A's 1s auto-reconnect fires, hits port conflict on P/T2, and detaches
+        // 4. Wait until Window A's 1s auto-reconnect fires, hits port conflict on P1/T2, and detaches
         await new Promise((r) => setTimeout(r, 1_300));
+        const connectsBeforeRecovery = envA.connectTunnelCalls.length;
 
         // 5. L1: Open Window A's panel AFTER Window B was activated — A must get its OWN panel bridge!
+        //    Switch Window A to a fresh available port pair (pNew/tNew) keeping autoConfigureHttpProxy=true!
         if (recoveryPath === "panel") {
           envA.commands.get("antigravityTether.openPanel")?.();
           const bridgeA = envA.getPanelBridge();
           assert.ok(bridgeA, "L1: Window A opened AFTER envB.activate() must receive its own panel bridge");
           assert.equal(envB.getPanelBridge(), null, "L1: Window B must NOT receive Window A's panel bridge");
-          await bridgeA.onSaveRemoteSettings({
-            remoteProxyPort: p1,
-            tunnelPort: t2,
+          const saveRes = await bridgeA.onSaveRemoteSettings({
+            remoteProxyPort: pNew,
+            tunnelPort: tNew,
             remoteIdleTimeoutMinutes: 15,
             bootQueueTimeoutMs: 12_000,
-            autoConfigureHttpProxy: false,
+            autoConfigureHttpProxy: true,
           });
+          assert.equal(saveRes.restarted, true);
         } else {
-          envA.globalCfg["antigravityTether.tunnelPort"] = t2;
+          envA.globalCfg["antigravityTether.remoteProxyPort"] = pNew;
+          envA.globalCfg["antigravityTether.tunnelPort"] = tNew;
           envA.fireConfigChange();
         }
 
-        // 6. Window A MUST connect as Standby to P/T2 (NOT roll back T2 -> T1)!
+        // 6. H1: New daemon listening, new tunnel connected, AND Machine http.proxy + portsAttributes converged!
         assert.equal(
-          await waitUntil(async () => {
-            const probe = await connectUds(managedSock);
-            sendNdjson(probe.socket, { type: "GET_STATUS", requestId: "chk-h1" });
-            const st = await probe.waitFor((m) => m.type === "STATUS_UPDATE" && m.requestId === "chk-h1");
-            probe.socket.destroy();
-            return st.type === "STATUS_UPDATE" && st.status.connectedWindows === 2;
+          await waitUntil(() => {
+            const attrs = envA.globalCfg["remote.portsAttributes"] as Record<string, unknown> | undefined;
+            const latestTunnelCall = envA.connectTunnelCalls[envA.connectTunnelCalls.length - 1];
+            return (
+              envA.connectTunnelCalls.length > connectsBeforeRecovery &&
+              latestTunnelCall?.["tunnelPort"] === tNew &&
+              envA.globalCfg["http.proxy"] === `http://127.0.0.1:${pNew}` &&
+              Boolean(attrs && attrs[String(tNew)] && !attrs[String(t1)])
+            );
           }, 4_000),
           true,
-          `H1 (${recoveryPath}): previously-connected Window A must recover after daemon replacement`,
+          `H1 (${recoveryPath}): port recovery must connect new tunnel AND converge http.proxy & portsAttributes (retiring stale T1)`,
         );
-        assert.equal(envA.globalCfg["antigravityTether.tunnelPort"], t2);
+        assert.equal(envA.globalCfg["antigravityTether.remoteProxyPort"], pNew);
+        assert.equal(envA.globalCfg["antigravityTether.tunnelPort"], tNew);
 
-        envA.deactivate();
+        await (envA.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+        await waitUntil(async () => !(await isPortOpen(pNew)));
         await (envB.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
         await waitUntil(async () => !(await isPortOpen(p1)));
       } finally {
@@ -990,6 +1013,16 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       try {
         env1.activate();
         assert.equal(await waitUntil(() => !failConfirmAfterNoProxy && Array.isArray(env1.globalCfg["http.noProxy"])), true);
+        // L1: Verify by-value persistence — pendingWrite MUST still be present with addedEntries empty!
+        const interruptedSaved = env1.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as
+          | { noProxy?: { addedEntries?: string[]; pendingWrite?: { added?: string[] } } }
+          | undefined;
+        assert.ok(interruptedSaved?.noProxy?.pendingWrite, "L1: pendingWrite must remain persisted when confirm fails");
+        assert.equal(
+          interruptedSaved?.noProxy?.addedEntries?.length,
+          0,
+          "L1: addedEntries must stay empty before restart recovery",
+        );
         const persistedCfg = { ...env1.globalCfg };
         const persistedState = [...env1.globalStateMap.entries()];
         env1.deactivate();
@@ -1080,7 +1113,106 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       }
     }
 
-    // --- M2 (mixed IDE settings edit: port + autoConfigureHttpProxy=false) & M3 (user deletes explicit key) ---
+    // --- M1 (Priority #2): concurrent delete of corp.internal OR concurrent add of lowercase "localhost"
+    //     during pendingWrite staging + confirm persistence failure -> restart & cleanup stay exact! ---
+    for (const scenario of ["delete-corp", "add-lowercase-localhost"] as const) {
+      const p1 = await allocFreePort();
+      const t1 = await allocFreePort();
+      let mutatedOnce = false;
+      let failConfirm = true;
+      const initialNoProxy = scenario === "delete-corp" ? ["corp.internal"] : undefined;
+      const env1 = createRemoteExtensionHarness(
+        {
+          "antigravityTether.remoteProxyPort": p1,
+          "antigravityTether.tunnelPort": t1,
+          "antigravityTether.autoConfigureHttpProxy": true,
+          ...(initialNoProxy ? { "http.noProxy": initialNoProxy } : {}),
+        },
+        {
+          hooks: {
+            onStateUpdate: (_k, v) => {
+              const rec = v as {
+                noProxy?: { addedEntries?: string[]; pendingWrite?: { target?: string[]; added?: string[] } };
+              } | undefined;
+              if (!mutatedOnce && rec?.noProxy?.pendingWrite?.added && rec.noProxy.pendingWrite.added.length > 0) {
+                mutatedOnce = true;
+                if (scenario === "delete-corp") {
+                  delete env1.globalCfg["http.noProxy"];
+                } else {
+                  env1.globalCfg["http.noProxy"] = ["localhost"];
+                }
+                return;
+              }
+              if (
+                mutatedOnce &&
+                failConfirm &&
+                rec?.noProxy &&
+                rec.noProxy.pendingWrite === undefined &&
+                Array.isArray(rec.noProxy.addedEntries) &&
+                rec.noProxy.addedEntries.length > 0
+              ) {
+                failConfirm = false;
+                throw new Error(`sim-confirm-fail-${scenario}`);
+              }
+            },
+          },
+        },
+      );
+      try {
+        env1.activate();
+        assert.equal(await waitUntil(() => mutatedOnce && !failConfirm), true);
+        const savedSnap = env1.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as
+          | { noProxy?: { addedEntries?: string[]; pendingWrite?: { target?: string[]; added?: string[] } } }
+          | undefined;
+        assert.ok(savedSnap?.noProxy?.pendingWrite, `M1 (${scenario}): updated pendingWrite must be persisted`);
+        assert.equal(savedSnap?.noProxy?.addedEntries?.length, 0);
+        if (scenario === "delete-corp") {
+          assert.equal(savedSnap?.noProxy?.pendingWrite?.target?.includes("corp.internal"), false);
+        } else {
+          assert.equal(savedSnap?.noProxy?.pendingWrite?.added?.includes("localhost"), false);
+        }
+
+        const persistedCfg = { ...env1.globalCfg };
+        const persistedState = [...env1.globalStateMap.entries()];
+        env1.deactivate();
+
+        const env2 = createRemoteExtensionHarness(persistedCfg, { initialState: persistedState });
+        try {
+          env2.activate();
+          assert.equal(
+            await waitUntil(() => {
+              const r = env2.globalStateMap.get("antigravityTether.savedMachineSettings.v2") as
+                | { noProxy?: { pendingWrite?: unknown; addedEntries?: string[] } }
+                | undefined;
+              return Boolean(r?.noProxy && r.noProxy.pendingWrite === undefined && (r.noProxy.addedEntries?.length ?? 0) > 0);
+            }),
+            true,
+          );
+          await (env2.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);
+          if (scenario === "delete-corp") {
+            assert.equal(
+              env2.globalCfg["http.noProxy"],
+              undefined,
+              "M1 (delete-corp): all 8 defaults must be cleaned up after restart",
+            );
+          } else {
+            assert.deepEqual(
+              env2.globalCfg["http.noProxy"],
+              ["localhost"],
+              "M1 (add-lowercase-localhost): user's lowercase localhost must survive cleanup after restart",
+            );
+          }
+          await waitUntil(async () => !(await isPortOpen(p1)));
+        } finally {
+          env2.cleanup();
+        }
+      } finally {
+        env1.cleanup();
+      }
+    }
+
+    // --- M2 (Priority #3: BOTH IDE Settings AND Panel failure recovery apply surviving non-port edits!)
+    //     & M3 (user deletes explicit key -> manifest default true must NOT fool rollback!) ---
     {
       const p1 = await allocFreePort();
       const t1 = await allocFreePort();
@@ -1089,6 +1221,7 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
       const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
       const managedSock = getDaemonSocketPath(uid, p1);
       let deleteAutoDuringSwitch = false;
+      let enableAutoDuringPanelFail = false;
       const env = createRemoteExtensionHarness(
         {
           "antigravityTether.remoteProxyPort": p1,
@@ -1100,9 +1233,18 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
             onConfigUpdate: (full, val, cfg) => {
               if (deleteAutoDuringSwitch && full === "http.proxy" && val === `http://127.0.0.1:${p2}`) {
                 deleteAutoDuringSwitch = false;
-                // M3: User deletes explicit autoConfigureHttpProxy key to reset to default `true`
+                // M3: User deletes explicit autoConfigureHttpProxy key (manifest default is `true`)
                 delete cfg["antigravityTether.autoConfigureHttpProxy"];
                 throw new Error("sim-m3-switch-fail");
+              }
+              if (
+                enableAutoDuringPanelFail &&
+                full === "antigravityTether.remoteProxyPort" &&
+                val === p1
+              ) {
+                enableAutoDuringPanelFail = false;
+                // M2 (Panel): User enables autoConfigureHttpProxy=true via IDE while Panel rollback is suppressed
+                cfg["antigravityTether.autoConfigureHttpProxy"] = true;
               }
             },
           },
@@ -1113,7 +1255,7 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         env.activate();
         assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === `http://127.0.0.1:${p1}`), true);
 
-        // Attach Standby B so IDE mixed edit's port switch is rejected
+        // Attach Standby B so port switches are rejected
         const winB = await connectUds(managedSock);
         winBSock = winB.socket;
         sendNdjson(winB.socket, {
@@ -1126,12 +1268,10 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         });
         await winB.waitFor((m) => m.type === "WELCOME");
 
-        // M2: Single IDE settings edit changes BOTH tunnelPort -> t2 AND autoConfigureHttpProxy -> false
+        // M2 (IDE Settings): single edit changes tunnelPort -> t2 AND autoConfigureHttpProxy -> false
         env.globalCfg["antigravityTether.tunnelPort"] = t2;
         env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
         env.fireConfigChange();
-
-        // Port rolls back to t1, while surviving autoConfigureHttpProxy=false takes effect & clears Machine http.proxy!
         assert.equal(
           await waitUntil(
             () =>
@@ -1141,10 +1281,38 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
             4_000,
           ),
           true,
-          "M2: surviving autoConfigureHttpProxy=false must take effect and clean up Machine http.proxy after port rejection",
+          "M2 (IDE Settings): surviving autoConfigureHttpProxy=false must clean up Machine http.proxy",
         );
 
-        // Disconnect Standby B so sole-window port switch proceeds into M3 test
+        // M2 (Panel): Panel port switch rejected; while rollback runs (events suppressed), user turns
+        // autoConfigureHttpProxy=true in IDE -> rollback preserves true AND configures Machine http.proxy!
+        env.commands.get("antigravityTether.openPanel")?.();
+        const bridge = env.getPanelBridge();
+        assert.ok(bridge);
+        enableAutoDuringPanelFail = true;
+        await assert.rejects(
+          () =>
+            bridge.onSaveRemoteSettings({
+              remoteProxyPort: p2,
+              tunnelPort: t1,
+              remoteIdleTimeoutMinutes: 15,
+              bootQueueTimeoutMs: 12_000,
+              autoConfigureHttpProxy: false,
+            }),
+          /another window|另一窗口/i,
+        );
+        assert.equal(env.globalCfg["antigravityTether.remoteProxyPort"], p1);
+        assert.equal(env.globalCfg["antigravityTether.autoConfigureHttpProxy"], true);
+        assert.equal(
+          env.globalCfg["http.proxy"],
+          `http://127.0.0.1:${p1}`,
+          "M2 (Panel): surviving autoConfigureHttpProxy=true must take effect & configure Machine http.proxy",
+        );
+
+        // Reset autoConfigureHttpProxy to false, disconnect Standby B, then run M3 deletion test
+        env.globalCfg["antigravityTether.autoConfigureHttpProxy"] = false;
+        env.fireConfigChange();
+        assert.equal(await waitUntil(() => env.globalCfg["http.proxy"] === undefined), true);
         winB.socket.destroy();
         winBSock = null;
         assert.equal(
@@ -1158,11 +1326,8 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
           true,
         );
 
-        // M3: Start with explicit autoConfigureHttpProxy=false, Panel saves true + p2,
-        // user deletes autoConfigureHttpProxy key while switch fails -> rollback MUST NOT write false back!
-        env.commands.get("antigravityTether.openPanel")?.();
-        const bridge = env.getPanelBridge();
-        assert.ok(bridge);
+        // M3: Explicit autoConfigureHttpProxy=false -> Panel saves true + p2 -> user deletes key
+        // (schema default is true!) while switch fails -> rollback MUST skip deleted key!
         deleteAutoDuringSwitch = true;
         await assert.rejects(
           () =>
@@ -1179,7 +1344,7 @@ describe("v0.2.4 Suite 4 — Configuration write & rollback fault matrix (M2, M3
         assert.equal(
           Object.prototype.hasOwnProperty.call(env.globalCfg, "antigravityTether.autoConfigureHttpProxy"),
           false,
-          "M3: rollback must skip key deleted by user instead of overwriting reset back to false",
+          "M3: rollback must skip key deleted by user even when manifest default equals written value true",
         );
 
         await (env.commands.get("antigravityTether.disableAndCleanup")?.() as Promise<void>);

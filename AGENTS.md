@@ -1,0 +1,85 @@
+# AGENTS.md — Antigravity Tether Engineering Guidelines
+
+This document captures the frozen architectural constraints, module boundaries, UI/UX contracts, and verification workflow for **Antigravity Tether** (`antigravity-tether`).
+
+---
+
+## 1. Frozen Architectural Redlines
+
+1. **Pure TypeScript / Node.js, zero native binaries**:
+   - Never introduce `.node` addons, Go/C++ binaries, `mgraftcp`, or `libdnsredir.so`.
+   - Zero external runtime dependencies in packaged VSIX archives (`node_modules/` MUST NOT exist inside either `.vsix`). Pure-JS npm libraries bundled inline by `esbuild` are permitted (currently `socks@2.8.11` + transitive MIT libs inside `packages/local/dist/local-tunnel-worker.js`), and `scripts/third-party-notices.mjs` MUST auto-generate and byte-verify `extension/THIRD_PARTY_NOTICES.txt` from the `esbuild` metafile.
+2. **Never modify `~/.ssh/config` or tamper with `agy`**:
+   - Never write `Include`, `RemoteForward`, or `ControlMaster` into `~/.ssh/config`.
+   - Never modify `~/.gemini/bin/agy`, `agy.version.json`, or inject `LD_PRELOAD` / `ptrace`.
+   - Integrate strictly through Antigravity IDE `>= 2.6.0` Machine-level `http.proxy`, `http.noProxy`, and `remote.portsAttributes`.
+3. **Data plane isolated in standalone workers over binary TCP Mux**:
+   - Never proxy network payload traffic through VS Code `executeCommand` / Extension Host JSON-RPC (`executeCommand` is control plane only).
+   - Standalone worker bundles (`local-tunnel-worker.js`, `remote-proxy-worker.js`) MUST NOT import `vscode`.
+   - Retain the hardened custom `ATTH` binary TCP Mux (512 KiB per-stream flow-control window, `FIN` half-close, 256-bit one-time session token auth, 25s/15s main-connection `PING`/`PONG`). Any `node:http2` replacement must be benchmarked on a separate PoC branch first.
+   - **Never set a short idle timeout on individual logical MuxStreams** (SSE, gRPC, HTTP/2, and autocomplete streams legitimately stay silent for minutes).
+4. **Fixed remote tunnel port (`17891`)**:
+   - Never use random `listen(0)` in production (`vscode.env.asExternalUri` persists forwarded entries).
+   - Always configure `remote.portsAttributes` (`label: "Antigravity Tether Tunnel"`, `onAutoForward: "silent"`) and parse the actual mapped host/port returned by `asExternalUri` (with IPv4/IPv6 loopback fallback).
+5. **Fast startup & trust boundaries**:
+   - Both extensions MUST use `"activationEvents": ["*"]` (never `onStartupFinished`), with lazy-loaded `./panel.js` kept external in `esbuild`.
+   - Cold start uses **0-`await` synchronous `net.createServer({ pauseOnConnect: true, allowHalfOpen: true }).listen()`** + `SCM_RIGHTS` FD handover (explicitly restoring `allowHalfOpen = true` on adopted handles) + bounded Boot Hold Queue + 15-minute idle auto-exit daemon.
+   - All daemon runtime files live inside a per-UID **`0700` private directory** (`/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.{sock,log}`, files `0600`), enforced via `ensurePrivateRuntimeDir()` / `validateSecureSocketPath()` (`lstatSync`, rejecting symlinks and foreign UIDs) and `O_NOFOLLOW` + `fchmodSync(fd, 0o600)` in `DaemonLogger`.
+   - Preserve `mode: "http"` vs `mode: "connect"` in `http-proxy.ts` (never rewrite plaintext HTTP to `CONNECT :80`) and perform synchronous `/proc` classification BEFORE `httpServer.emit("connection", socket)`.
+6. **Git & licensing hygiene**:
+   - MIT License, copyright `EricwanAR`, publisher `ericwanar`.
+   - Never push to git remotes unless explicitly requested by the user. Keep `res-raw/` gitignored as local raw artwork staging.
+
+---
+
+## 2. Repository Structure & Ownership
+
+- `packages/shared` (`@antigravity-tether/shared`):
+  - `src/mux/` — `ATTH` framing, `MuxStream`, `MuxSession`
+  - `src/ipc/protocol.ts` — NDJSON framing & canonical IPC message contracts (`RemoteHelloMessage`, etc.)
+  - `src/runtime-security.ts` — `0700` private runtime directory & UDS trust boundary validation
+  - `src/domain.ts`, `src/uri.ts`, `src/version.ts`, `src/constants.ts`, `src/i18n.ts` — shared domain/CIDR (`net.BlockList`), URI, IDE semver, config normalizers, and i18n
+- `packages/local` (`antigravity-tether-local`, `extensionKind: ["ui"]`):
+  - Local extension entry, single bottom-left status bar item (`Agy Tether:`), local panel, and `src/worker/{local-tunnel-worker,upstream}.ts` (`node:http` CONNECT + bundled `socks`).
+- `packages/remote` (`antigravity-tether-remote`, `extensionKind: ["workspace"]`):
+  - `src/extension.ts` — remote controller, UDS client, Machine settings ownership & convergence
+  - `src/early-bind.ts` — 0-await early bind, `SCM_RIGHTS` handover, and single-deadline legacy `<= 0.2.2` one-way nudge
+  - `src/panel.ts` — Control Panel webview
+  - `src/worker/{remote-proxy-worker,http-proxy,proc-classifier,logger}.ts` — detached daemon, `node:http` proxy bridge, `/proc` classifier (with symlink `realpath` + `cmdline` fallback), and `0600` rotating async logger
+- `scripts/`: `build.mjs` (`esbuild` CJS bundler + `__ANTIGRAVITY_TETHER_VERSION__` define), `package-vsix.mjs` (dual VSIX build + L4 ZIP/byte-exact/icon/notices verifier), `third-party-notices.mjs`.
+- `tests/`: `node:test` suites + shared typed mock harness `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, by-value `structuredClone` state, manifest defaults).
+
+---
+
+## 3. Locked UI/UX Contracts (Do Not Regress)
+
+- Single bottom-left status bar item owned by `packages/local`: prefix `Agy Tether:`, alignment `Left, 100`, `id: "antigravityTether.status"`, `name: "Antigravity Tether"`.
+- Left-click opens the Control Panel directly; hover shows an icon-less anchored `MarkdownString` menu with explicit `isTrusted: { enabledCommands: [...] }` allowlist.
+- Control Panel (`packages/remote/src/panel.ts`): top-center toast, keep `↻` refresh icon, non-highlighted secondary Reconnect button, no log path in header meta row, hide window-role badge when `<= 1` window, uniform settings rows without repeated "instant effect" tags, Row 1 Routing Mode (`auto` / `domain`), Row 2 dynamic label (`Proxy Agent Commands` ↔ `Global Proxy` with no parenthetical), Row 3 inline local proxy edit with edit-revision guard, Row 4 log level + log viewers, collapsible More Settings without `"Click to expand"` copy.
+- Default ports remain `17890` / `17891`; `DEFAULT_PROXY_DOMAINS` remains the exact 11 Google/Antigravity domains (no `open-vsx.org`).
+
+---
+
+## 4. Maintenance & Anti-Snowball Discipline
+
+- **Avoid turning `packages/remote/src/extension.ts` into a database transaction manager**: VS Code's `workspace.getConfiguration().update()` and `globalState.update()` do not offer cross-key ACID transactions. Prefer simple, self-healing, single-ownership paths over stacking extra pending flags, retry timers, or secondary recovery pipelines.
+- **Triage review findings pragmatically**:
+  - Block/fix immediately: repeatable crashes on normal network faults, security boundary regressions, multi-window disruption, or permanent user config corruption.
+  - Accept or defer: multi-fault simultaneous races inside millisecond `await` gaps whose remediation adds more state complexity than real-world risk.
+- **Release versioning reminder**: When shipping changes to `remote-proxy-worker.js` intended to replace an already-installed running daemon, always bump the semver across all four `package.json` files (`root`, `shared`, `local`, `remote`) so running daemons step aside cleanly on newer `HELLO`.
+
+---
+
+## 5. Verification Commands
+
+In sandboxed environments where pnpm dependency verification hits network 403, pass `--config.verify-deps-before-run=false`:
+
+```bash
+pnpm --config.verify-deps-before-run=false run typecheck
+pnpm --config.verify-deps-before-run=false run lint
+node scripts/build.mjs
+node --test --test-timeout=30000 tests/*.test.ts
+pnpm --config.verify-deps-before-run=false run package
+```
+
+All new remote-extension integration tests MUST reuse `tests/helpers/remote-ext-harness.ts` rather than duplicating inline mock environments.

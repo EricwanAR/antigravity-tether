@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
@@ -130,7 +130,13 @@ export async function buildAll({ sourcemap = false } = {}) {
     rmSync(pkg.distDir, { recursive: true, force: true });
     mkdirSync(pkg.distDir, { recursive: true });
 
-    console.log(`\n[build] Building packages/${pkg.name}...`);
+    const pkgJsonPath = join(pkg.dir, "package.json");
+    const pkgVersion = JSON.parse(readFileSync(pkgJsonPath, "utf8")).version;
+    if (typeof pkgVersion !== "string" || pkgVersion.length === 0) {
+      throw new Error(`Invalid or missing version in ${relative(ROOT_DIR, pkgJsonPath)}`);
+    }
+
+    console.log(`\n[build] Building packages/${pkg.name} (v${pkgVersion})...`);
     let pkgTotalBytes = 0;
     const pkgThirdParty = new Map();
 
@@ -152,6 +158,9 @@ export async function buildAll({ sourcemap = false } = {}) {
         format: "cjs",
         minify: true,
         sourcemap,
+        define: {
+          __ANTIGRAVITY_TETHER_VERSION__: JSON.stringify(pkgVersion),
+        },
         external: entry.external,
         metafile: true,
         logLevel: "warning",

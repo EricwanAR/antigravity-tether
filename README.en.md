@@ -168,7 +168,7 @@ Interactions:
    - **`Antigravity Tether (Remote)`**: Remote extension lifecycle, mapped tunnel URIs, Machine `http.proxy` management, and streamed logs from the remote daemon.
    - **`Antigravity Tether (Local)`**: Local extension activation, upstream proxy probes, and `local-tunnel-worker` reconnect events.
 2. **Rotating Remote Daemon Log File**:
-   - Path: `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log` (stored inside a per-user `0700` private directory `/tmp/antigravity-tether-<uid>/` with `0600` owner-only file permissions, alongside the daemon socket `daemon-<proxyPort>.sock`; upgrading from `<= 0.2.2` automatically hands over any legacy daemon into this `0700` private runtime directory).
+   - Path: `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log` (stored inside a per-user `0700` private directory `/tmp/antigravity-tether-<uid>/` with `0600` owner-only file permissions, alongside the daemon socket `daemon-<proxyPort>.sock`; when upgrading from `<= 0.2.2`, normal running legacy daemons are handed over automatically into this `0700` private runtime directory, while rare uninitialized or stubborn legacy daemons holding the port trigger a conflict warning guiding manual cleanup).
    - Auto-rotation: Rotates to `.1` (keeping 1 backup) once the file reaches **2 MiB**.
    - Live debug tracing: Switch `antigravityTether.logLevel` to `"debug"` (hot-switchable from the Control Panel without restart) to inspect per-request `/proc` PID or domain routing decisions.
 

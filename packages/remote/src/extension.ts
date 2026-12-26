@@ -190,7 +190,7 @@ function resolveExtensionVersionFromContext(context: vscode.ExtensionContext): s
   }
   return typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
     ? __ANTIGRAVITY_TETHER_VERSION__
-    : "0.2.4";
+    : "0.3.0";
 }
 
 function waitSocketClose(sock: net.Socket, timeoutMs = 500): Promise<void> {
@@ -501,6 +501,7 @@ class RemoteExtensionController implements vscode.Disposable {
   private disabled = false;
   private disposed = false;
   private missingLocalNotified = false;
+  private staleTunnelNotified = false;
   private lastNotifiedLocalStateKey: string | null = null;
   private lastShutdownReason: string | null = null;
 
@@ -1499,16 +1500,30 @@ class RemoteExtensionController implements vscode.Disposable {
         this.logger.info(
           `Role updated: ${msg.role} (leader=${msg.leaderWindowId ?? "none"}, reason=${msg.reason ?? "-"})`,
         );
+        const tunnelPort =
+          this.activeDaemonTunnelPort ??
+          this.remoteStatus?.tunnelPort ??
+          this.runtimeConfig.tunnelPort;
         if (msg.role === "leader" && msg.tokenHex) {
           this.activeTokenHex = msg.tokenHex;
           // L1: Only unsolicited daemon pushes trigger establishReverseTunnel here; matched
           // CLAIM_LEADER callers (reconnectTunnel / auth refresh) own their single await call!
           if (!matchedPending) {
-            const tunnelPort = this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort;
-            void this.establishReverseTunnel(tunnelPort, msg.tokenHex);
+            void this.establishReverseTunnel(tunnelPort, msg.tokenHex, {
+              releaseStaleForwardFirst: msg.reason === "leader-disconnected-failover",
+            });
           }
         } else if (msg.role === "standby") {
           this.activeTokenHex = "";
+          // Multi-window (3+ windows) failover: release this Standby window's refcount on the
+          // departed Leader's stale IDE SharedProcessTunnel (both UDS-first and Mux-TCP-first
+          // disconnect orders) so the newly promoted Leader can recreate a fresh tunnel.
+          if (
+            msg.reason === "leader-disconnected-failover" ||
+            msg.reason === "tunnel-lost-failover"
+          ) {
+            void this.releaseIdeTunnelForward(tunnelPort, "standby-failover-release");
+          }
         }
         this.syncPanelAndLocalState();
         break;
@@ -1529,6 +1544,9 @@ class RemoteExtensionController implements vscode.Disposable {
 
       case "STATUS_UPDATE": {
         this.remoteStatus = msg.status;
+        if (msg.status.tunnelState === "connected") {
+          this.staleTunnelNotified = false;
+        }
         this.syncPanelAndLocalState();
         break;
       }
@@ -1568,25 +1586,91 @@ class RemoteExtensionController implements vscode.Disposable {
   }
 
   /**
+   * Plan A: Releases this window's IDE forwarded tunnel reference for the exact configured
+   * `tunnelPort` (`127.0.0.1` and `localhost`) via the workbench `remote.tunnel.closeInline`
+   * explicit-payload branch (`Ype(r)`).
+   *
+   * Note: Clearing `tunnelViewMultiSelection` before each call is a best-effort safeguard for
+   * current Antigravity/VS Code workbench internals (the two commands execute across an async
+   * boundary, and internal command behavior may change in future IDE releases).
+   */
+  private async releaseIdeTunnelForward(tunnelPort: number, reason: string): Promise<void> {
+    if (this.disposed || this.disabled) {
+      return;
+    }
+    this.logger.info(
+      `Releasing IDE forwarded tunnel for port ${tunnelPort} (reason=${reason})`,
+    );
+    try {
+      for (const remoteHost of ["127.0.0.1", "localhost"] as const) {
+        await vscode.commands.executeCommand("setContext", "tunnelViewMultiSelection", undefined);
+        await vscode.commands.executeCommand("remote.tunnel.closeInline", {
+          tunnelType: "Forwarded",
+          remoteHost,
+          remotePort: tunnelPort,
+          source: { source: 0, description: "" },
+        });
+      }
+    } catch (err) {
+      this.logger.warn(
+        `Failed to release IDE forwarded tunnel for port ${tunnelPort}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private notifyStaleTunnelFallback(tunnelPort: number): void {
+    if (this.staleTunnelNotified || this.disposed || this.disabled) {
+      return;
+    }
+    this.staleTunnelNotified = true;
+    const openPortsLabel = t(this.locale, "notify.action.openPortsView");
+    const reconnectLabel = t(this.locale, "notify.action.reconnect");
+    void vscode.window
+      .showWarningMessage(
+        t(this.locale, "notify.staleTunnelFallback", { port: tunnelPort }),
+        openPortsLabel,
+        reconnectLabel,
+      )
+      .then((choice) => {
+        if (choice === openPortsLabel) {
+          void vscode.commands.executeCommand("~remote.forwardedPorts.focus");
+        } else if (choice === reconnectLabel) {
+          void this.reconnectTunnel();
+        }
+      });
+  }
+
+  /**
    * M2 & M3: Resolves `asExternalUri` + invokes `CMD_LOCAL_CONNECT_TUNNEL` inside a bounded
    * exponential backoff loop, honoring `ConnectTunnelResult` (`{ ok, status, error?, fatal? }`).
    */
   private async establishReverseTunnel(
     tunnelPort: number,
     tokenHex: string,
-    allowAuthTokenRefresh = true,
+    options?: { allowAuthTokenRefresh?: boolean; releaseStaleForwardFirst?: boolean },
   ): Promise<void> {
     if (this.disposed || this.disabled || this.role !== "leader" || !tokenHex) {
       return;
     }
 
+    const allowAuthTokenRefresh = options?.allowAuthTokenRefresh ?? true;
     const seq = ++this.connectSequence;
     const localUri = vscode.Uri.parse(`http://127.0.0.1:${tunnelPort}`);
-    const retryDelaysMs = [250, 500, 1_000, 2_000, 4_000, 5_000];
+    const retryDelaysMs = [500, 1_500, 3_000];
     let commandMissing = false;
+
+    if (options?.releaseStaleForwardFirst) {
+      await this.releaseIdeTunnelForward(tunnelPort, "leader-failover");
+      if (this.disposed || this.disabled || this.role !== "leader" || seq !== this.connectSequence) {
+        return;
+      }
+    }
 
     for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
       if (this.disposed || this.disabled || this.role !== "leader" || seq !== this.connectSequence) {
+        return;
+      }
+      if (attempt > 0 && this.remoteStatus?.tunnelState === "connected") {
         return;
       }
 
@@ -1654,7 +1738,9 @@ class RemoteExtensionController implements vscode.Disposable {
                   reply.tokenHex !== tokenHex
                 ) {
                   this.activeTokenHex = reply.tokenHex;
-                  await this.establishReverseTunnel(tunnelPort, reply.tokenHex, false);
+                  await this.establishReverseTunnel(tunnelPort, reply.tokenHex, {
+                    allowAuthTokenRefresh: false,
+                  });
                 }
               } catch (claimErr) {
                 this.logger.error(
@@ -1665,13 +1751,27 @@ class RemoteExtensionController implements vscode.Disposable {
             this.syncPanelAndLocalState();
             return;
           }
-          // Non-fatal error: retry with backoff
+          // Non-fatal error: release stale IDE forwarded tunnel reference, then re-resolve asExternalUri
           const waitMs = retryDelaysMs[attempt];
           if (waitMs === undefined) {
+            this.logger.warn(
+              `${CMD_LOCAL_CONNECT_TUNNEL} did not reach connected state after ${attempt + 1} attempt(s); local worker continues background reconnect`,
+            );
             this.syncPanelAndLocalState();
+            this.notifyStaleTunnelFallback(tunnelPort);
             return;
           }
           await delay(waitMs);
+          if (
+            this.disposed ||
+            this.disabled ||
+            this.role !== "leader" ||
+            seq !== this.connectSequence ||
+            this.remoteStatus?.tunnelState === "connected"
+          ) {
+            return;
+          }
+          await this.releaseIdeTunnelForward(tunnelPort, `retry-attempt-${attempt + 2}`);
           continue;
         }
 
@@ -1679,6 +1779,7 @@ class RemoteExtensionController implements vscode.Disposable {
           this.localStatus = result.status;
         }
         this.missingLocalNotified = false;
+        this.staleTunnelNotified = false;
         this.logger.info(`Invoked ${CMD_LOCAL_CONNECT_TUNNEL} successfully (attempt=${attempt + 1})`);
         this.lastNotifiedLocalStateKey = null;
         this.syncPanelAndLocalState();
@@ -2443,8 +2544,13 @@ class RemoteExtensionController implements vscode.Disposable {
           return;
         }
         if (reply.type === "ROLE_ASSIGNED" && reply.role === "leader" && reply.tokenHex) {
-          const tunnelPort = this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort;
-          await this.establishReverseTunnel(tunnelPort, reply.tokenHex);
+          const tunnelPort =
+            this.activeDaemonTunnelPort ??
+            this.remoteStatus?.tunnelPort ??
+            this.runtimeConfig.tunnelPort;
+          await this.establishReverseTunnel(tunnelPort, reply.tokenHex, {
+            releaseStaleForwardFirst: this.remoteStatus?.tunnelState !== "connected",
+          });
         }
       } catch {
         if (!this.isStaleGeneration(gen) && this.activeTokenHex) {

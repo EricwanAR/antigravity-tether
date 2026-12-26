@@ -59,6 +59,7 @@ export interface HarnessEnv {
   globalCfg: Record<string, unknown>;
   globalStateMap: Map<string, unknown>;
   commands: Map<string, (...args: unknown[]) => unknown>;
+  executedCommands: Array<{ id: string; args: unknown[] }>;
   connectTunnelCalls: Array<Record<string, unknown>>;
   asExternalUriCalls: string[];
   warnings: string[];
@@ -236,6 +237,7 @@ export function createRemoteExtensionHarness(
     (options?.initialState ?? []).map(([k, v]) => [k, cloneValue(v)]),
   );
   const commands = new Map<string, (...args: unknown[]) => unknown>();
+  const executedCommands: Array<{ id: string; args: unknown[] }> = [];
   const cfgListeners: Array<(ev: { affectsConfiguration(s: string): boolean }) => void> = [];
   const connectTunnelCalls: Array<Record<string, unknown>> = [];
   const asExternalUriCalls: string[] = [];
@@ -290,7 +292,9 @@ export function createRemoteExtensionHarness(
         commands.set(id, fn);
         return { dispose() {} };
       },
-      executeCommand: async (id: string, arg?: unknown) => {
+      executeCommand: async (id: string, ...args: unknown[]) => {
+        const arg = args[0];
+        executedCommands.push({ id, args });
         if (id === "antigravityTether.internal.local.connectTunnel") {
           if (arg && typeof arg === "object") {
             connectTunnelCalls.push(arg as Record<string, unknown>);
@@ -302,7 +306,7 @@ export function createRemoteExtensionHarness(
         }
         const handler = commands.get(id);
         if (handler) {
-          return handler(arg);
+          return handler(...args);
         }
         return undefined;
       },
@@ -377,6 +381,7 @@ export function createRemoteExtensionHarness(
     globalCfg,
     globalStateMap,
     commands,
+    executedCommands,
     connectTunnelCalls,
     asExternalUriCalls,
     warnings,

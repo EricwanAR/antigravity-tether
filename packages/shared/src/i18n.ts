@@ -123,6 +123,10 @@ const EN_MESSAGES = {
     "Antigravity Tether (Remote) is not active on the SSH host. Install ericwanar.antigravity-tether-remote on the remote host to enable tunneling.",
   "notify.missingLocalExt":
     "Antigravity Tether (Local) is not responding on your local machine. Ensure ericwanar.antigravity-tether-local is installed locally.",
+  "notify.staleTunnelFallback":
+    "Antigravity Tether failed to re-establish the reverse tunnel on port {port}. Stop forwarding port {port} in the Ports view, then click Reconnect.",
+  "notify.action.openPortsView": "Open Ports View",
+  "notify.action.reconnect": "Reconnect",
   "notify.ideVersionTooOld":
     "Antigravity IDE {current} is older than the recommended minimum {minRequired}. Some Tether features may not work as expected.",
   "notify.localProxyUnreachable":
@@ -262,6 +266,10 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
     "SSH 远端主机未启用 Antigravity Tether (Remote)。请在远端安装 ericwanar.antigravity-tether-remote 以启用隧道。",
   "notify.missingLocalExt":
     "本机 Antigravity Tether (Local) 未响应。请确认本机已安装 ericwanar.antigravity-tether-local。",
+  "notify.staleTunnelFallback":
+    "Antigravity Tether 未能恢复端口 {port} 的反向隧道。请在「端口」视图中停止转发端口 {port}，然后点击重连。",
+  "notify.action.openPortsView": "打开端口视图",
+  "notify.action.reconnect": "重连",
   "notify.ideVersionTooOld":
     "当前 Antigravity IDE 版本 {current} 低于推荐最低版本 {minRequired}，部分功能可能受限。",
   "notify.localProxyUnreachable":

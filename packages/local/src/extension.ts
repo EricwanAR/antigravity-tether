@@ -190,6 +190,17 @@ class LocalWorkerClient {
         fatal: true,
       };
     }
+    if (reply.error || reply.status.state !== "connected") {
+      return {
+        ok: false,
+        status: reply.status,
+        error:
+          reply.error ??
+          reply.status.lastError ??
+          `Tunnel not connected (state=${reply.status.state})`,
+        fatal: false,
+      };
+    }
     return { ok: true, status: reply.status };
   }
 

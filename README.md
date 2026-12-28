@@ -43,20 +43,10 @@
 
 ### 2. 分别安装到本机与远端
 
-**命令行方式：**
+两份 `.vsix` 安装包都只需保存在**本机**，无需手动上传到远程服务器：
 
-```bash
-# 在本机终端安装本地端
-antigravity --install-extension ./antigravity-tether-local-<version>.vsix
-
-# 连接到远程 SSH 主机后，在远程终端安装远端
-antigravity --install-extension ./antigravity-tether-remote-<version>.vsix
-```
-
-**图形界面方式：**
-
-1. 在本地窗口打开 **Extensions** 面板 → 右上角 `...` → **Install from VSIX...**，选择 `antigravity-tether-local-<version>.vsix`。
-2. 连上 Remote-SSH 主机后，重复上述步骤安装 `antigravity-tether-remote-<version>.vsix`。
+1. 在本地窗口打开 **Extensions** 面板 → 点击右上角 `...` → **Install from VSIX...**，选择 `antigravity-tether-local-<version>.vsix`。
+2. 连接到 Remote-SSH 远程主机后，再次打开 **Extensions** 面板 → `...` → **Install from VSIX...**，在文件选择框中选择本机的 `antigravity-tether-remote-<version>.vsix`（如默认显示远程目录，点击 **Show Local** 切换回本机目录即可）。
 
 ### 3. 开始使用
 

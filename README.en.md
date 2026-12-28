@@ -43,20 +43,10 @@ Download both `.vsix` archives from [GitHub Releases](../../releases):
 
 ### 2. Install on Local and Remote
 
-**Via CLI:**
+Keep both `.vsix` files on your **local machine** — no manual `scp` to the remote host is needed:
 
-```bash
-# Install locally
-antigravity --install-extension ./antigravity-tether-local-<version>.vsix
-
-# Install on the remote SSH host
-antigravity --install-extension ./antigravity-tether-remote-<version>.vsix
-```
-
-**Via UI:**
-
-1. Open **Extensions** in a local window → `...` → **Install from VSIX...** → select `antigravity-tether-local-<version>.vsix`.
-2. Connect to your Remote-SSH host and install `antigravity-tether-remote-<version>.vsix` the same way.
+1. In a local window, open the **Extensions** view → click `...` in the top-right → **Install from VSIX...** → select `antigravity-tether-local-<version>.vsix`.
+2. Connect to your Remote-SSH host, open **Extensions** → `...` → **Install from VSIX...**, and select your local `antigravity-tether-remote-<version>.vsix` (if the picker opens on the remote filesystem, click **Show Local** first).
 
 ### 3. Start using it
 

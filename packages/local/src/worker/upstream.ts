@@ -604,13 +604,129 @@ export async function connectViaSocks5Proxy(
 }
 
 /**
- * Dispatches upstream connection to HTTP or SOCKS5 connector based on `localProxy.type`.
+ * Connects directly to `target` using the local OS network stack (DNS + routing table,
+ * transparently traversing TUN interfaces, system VPNs, or direct local egress).
+ * - Preserves half-close (`allowHalfOpen: true`) and pauses the socket until bridged.
+ * - Reuses `createHttpAbsoluteToOriginTransform()` for plaintext `mode === "http"`.
+ * - Per-target dial failures NEVER mark the local upstream as unreachable
+ *   (`isLocalProxyUnreachable: false`).
+ */
+export async function connectDirect(
+  target: OpenTarget,
+  timeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
+): Promise<UpstreamConnection> {
+  const cleanHost = unbracketHost(target.host);
+  if (cleanHost.length === 0) {
+    throw new UpstreamConnectError("INVALID_TARGET", "Target host must not be empty", false);
+  }
+  if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+    throw new UpstreamConnectError(
+      "INVALID_TARGET",
+      `Target port must be an integer between 1 and 65535 (got ${String(target.port)})`,
+      false,
+    );
+  }
+
+  const authority = formatHostPort(cleanHost, target.port);
+  const socket = await new Promise<net.Socket>((resolve, reject) => {
+    const s = net.createConnection({
+      host: cleanHost,
+      port: target.port,
+      allowHalfOpen: true,
+    });
+    s.setNoDelay(true);
+
+    let settled = false;
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      s.off("connect", onConnect);
+      s.off("error", onError);
+      s.off("close", onClose);
+    };
+
+    const fail = (err: UpstreamConnectError): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!s.destroyed) {
+        s.destroy();
+      }
+      reject(err);
+    };
+
+    const onConnect = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      s.pause();
+      resolve(s);
+    };
+
+    const onError = (err: Error): void => {
+      fail(
+        new UpstreamConnectError(
+          "DIRECT_CONNECT_FAILED",
+          `Direct connect to ${authority} failed: ${err.message}`,
+          false,
+        ),
+      );
+    };
+
+    const onClose = (): void => {
+      fail(
+        new UpstreamConnectError(
+          "DIRECT_CONNECT_FAILED",
+          `Direct connection to ${authority} closed before establishing`,
+          false,
+        ),
+      );
+    };
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            fail(
+              new UpstreamConnectError(
+                "UPSTREAM_TIMEOUT",
+                `Direct connect to ${authority} timed out after ${timeoutMs}ms`,
+                false,
+              ),
+            );
+          }, timeoutMs)
+        : null;
+
+    s.once("connect", onConnect);
+    s.once("error", onError);
+    s.once("close", onClose);
+  });
+
+  if (target.mode === "http") {
+    return {
+      socket,
+      initialData: Buffer.alloc(0),
+      outboundTransform: createHttpAbsoluteToOriginTransform(),
+    };
+  }
+
+  return {
+    socket,
+    initialData: Buffer.alloc(0),
+  };
+}
+
+/**
+ * Dispatches upstream connection to Direct, SOCKS5, or HTTP connector based on `localProxy.type`.
  */
 export function connectUpstream(
   localProxy: LocalProxyConfig,
   target: OpenTarget,
   timeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
 ): Promise<UpstreamConnection> {
+  if (localProxy.type === "direct") {
+    return connectDirect(target, timeoutMs);
+  }
   if (localProxy.type === "socks5") {
     return connectViaSocks5Proxy(localProxy, target, timeoutMs);
   }
@@ -665,6 +781,8 @@ function readSocks5GreetingReply(socket: net.Socket, deadlineMs: number): Promis
 
 /**
  * Probes local proxy TCP reachability (and RFC 1928 NO-AUTH greeting for SOCKS5).
+ * In `direct` mode there is no local proxy listener to probe, so this reports ready immediately
+ * without making external network requests (avoiding offline errors and TUN Fake-IP false positives).
  */
 export async function probeLocalProxy(
   config: LocalProxyConfig,
@@ -677,6 +795,18 @@ export async function probeLocalProxy(
     port: config.port,
     type: config.type,
   };
+
+  if (snapshot.type === "direct") {
+    return {
+      timestamp: Date.now(),
+      ok: true,
+      localProxy: snapshot,
+      tcpReachable: true,
+      proxyHandshakeOk: true,
+      latencyMs: null,
+      error: null,
+    };
+  }
 
   let socket: net.Socket;
   try {

@@ -70,7 +70,8 @@
           "type": "string",
           "enum": [
             "http",
-            "socks5"
+            "socks5",
+            "direct"
           ],
           "default": "http",
           "scope": "application",

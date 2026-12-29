@@ -27,6 +27,7 @@ import {
   DEFAULT_NO_PROXY,
   DEFAULT_ROUTING_MODE,
   detectAntigravityVersion,
+  formatLocalProxyLogLabel,
   mergeNoProxyEntries,
   MIN_ANTIGRAVITY_IDE_VERSION,
   NdjsonFramer,
@@ -1863,7 +1864,7 @@ class RemoteExtensionController implements vscode.Disposable {
         this.localProbe = unwrapped.lastProbe;
       }
       this.logger.info(
-        `Updated local upstream proxy via panel to ${config.type}://${config.host}:${config.port} (ok=${String(unwrapped.lastProbe?.ok ?? "unknown")})`,
+        `Updated local upstream via panel to ${formatLocalProxyLogLabel(config)} (ok=${String(unwrapped.lastProbe?.ok ?? "unknown")})`,
       );
       this.panel?.postState(this.getPanelState());
       return unwrapped.lastProbe;

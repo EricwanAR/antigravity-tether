@@ -56,6 +56,8 @@ interface PanelStrings {
   btnConfigure: string;
   reachable: string;
   unreachable: string;
+  directEndpoint: string;
+  directReady: string;
   notProbed: string;
   none: string;
   remoteActive: string;
@@ -90,6 +92,8 @@ function getPanelStrings(language: string): PanelStrings {
       btnConfigure: "配置本地代理",
       reachable: "可达",
       unreachable: "不可达",
+      directEndpoint: "直连（系统网络栈）",
+      directReady: "直连就绪（跳过本地代理检测）",
       notProbed: "尚未探测",
       none: "无",
       remoteActive: "已连接远端扩展",
@@ -123,6 +127,8 @@ function getPanelStrings(language: string): PanelStrings {
     btnConfigure: "Configure Local Proxy",
     reachable: "Reachable",
     unreachable: "Unreachable",
+    directEndpoint: "Direct (System Network)",
+    directReady: "Direct Ready (proxy check skipped)",
     notProbed: "Not probed yet",
     none: "None",
     remoteActive: "Connected",
@@ -157,10 +163,16 @@ function renderHtml(
 ): string {
   const { localProxy, lastProbe, workerStatus, ideVersion, remoteName, remoteContacted } = snapshot;
 
-  const proxyEndpoint = `${localProxy.type}://${localProxy.host}:${localProxy.port}`;
+  const isDirect = localProxy.type === "direct";
+  const proxyEndpoint = isDirect
+    ? strings.directEndpoint
+    : `${localProxy.type}://${localProxy.host}:${localProxy.port}`;
   let proxyBadgeClass = "badge-muted";
   let proxyStatusText = strings.notProbed;
-  if (lastProbe) {
+  if (isDirect) {
+    proxyBadgeClass = "badge-ok";
+    proxyStatusText = strings.directReady;
+  } else if (lastProbe) {
     if (lastProbe.ok) {
       proxyBadgeClass = "badge-ok";
       proxyStatusText = strings.reachable;
@@ -172,7 +184,7 @@ function renderHtml(
     }
   }
   const proxyLatency =
-    lastProbe && lastProbe.latencyMs !== null ? `${lastProbe.latencyMs} ms` : "—";
+    !isDirect && lastProbe && lastProbe.latencyMs !== null ? `${lastProbe.latencyMs} ms` : "—";
 
   const tunnelState = workerStatus?.state ?? "disconnected";
   let tunnelBadgeClass = "badge-muted";
@@ -325,7 +337,7 @@ function renderHtml(
 
   <div class="actions">
     <button id="btn-refresh" type="button">${escapeHtml(strings.btnRefresh)}</button>
-    <button id="btn-probe" type="button" class="secondary">${escapeHtml(strings.btnProbe)}</button>
+    ${isDirect ? "" : `<button id="btn-probe" type="button" class="secondary">${escapeHtml(strings.btnProbe)}</button>`}
     <button id="btn-configure" type="button" class="secondary">${escapeHtml(strings.btnConfigure)}</button>
   </div>
 

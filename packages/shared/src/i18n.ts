@@ -49,7 +49,7 @@ const EN_MESSAGES = {
   "quickPick.reconnect": "Reconnect Tunnel",
   "quickPick.reconnectDesc": "Re-establish reverse binary tunnel and port forwarding",
   "quickPick.configureLocalProxy": "Configure Local Proxy",
-  "quickPick.configureLocalProxyDesc": "Set local proxy host, port, and protocol (HTTP / SOCKS5)",
+  "quickPick.configureLocalProxyDesc": "Set local outbound mode (HTTP / SOCKS5 / Direct) and proxy address",
   "quickPick.disableAndCleanup": "Disable & Clean Up",
   "quickPick.disableAndCleanupDesc": "Stop daemon, clear managed proxy settings, and disconnect tunnel",
 
@@ -138,7 +138,9 @@ const EN_MESSAGES = {
   "notify.action.confirmCleanup": "Disable & Clean Up",
   "notify.cleanupComplete":
     "Antigravity Tether has been disabled and all managed proxy settings were cleaned up.",
+  "localProxy.directLabel": "Direct (System Network)",
   "notify.configUpdated": "Local proxy updated to {endpoint}.",
+  "notify.configUpdatedDirect": "Local outbound mode updated to Direct (system network stack).",
   "notify.reportCopied": "Diagnostics report copied to clipboard.",
 } as const;
 
@@ -192,7 +194,7 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
   "quickPick.reconnect": "重连隧道",
   "quickPick.reconnectDesc": "重新建立反向二进制隧道与端口转发",
   "quickPick.configureLocalProxy": "配置本地代理",
-  "quickPick.configureLocalProxyDesc": "设置本地代理主机、端口与协议（HTTP / SOCKS5）",
+  "quickPick.configureLocalProxyDesc": "设置本地出口模式（HTTP / SOCKS5 / 直连）与代理地址",
   "quickPick.disableAndCleanup": "停用并清理",
   "quickPick.disableAndCleanupDesc": "停止守护进程、清除托管代理配置并断开隧道",
 
@@ -279,7 +281,9 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
   "notify.confirmCleanup": "确认停用 Antigravity Tether、停止远端守护进程并清除托管的代理配置吗？",
   "notify.action.confirmCleanup": "停用并清理",
   "notify.cleanupComplete": "已停用 Antigravity Tether 并清理所有托管代理配置。",
+  "localProxy.directLabel": "直连（系统网络栈）",
   "notify.configUpdated": "本地代理已更新为 {endpoint}。",
+  "notify.configUpdatedDirect": "本地出口已切换为直连（系统网络栈）。",
   "notify.reportCopied": "诊断报告已复制到剪贴板。",
 };
 

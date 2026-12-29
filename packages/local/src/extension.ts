@@ -27,6 +27,8 @@ import {
   STATUS_BAR_ITEM_ID,
   STATUS_BAR_ITEM_NAME,
   detectAntigravityVersion,
+  isLocalProxyType,
+  normalizeLocalProxyType,
   resolveLocale,
   t,
 } from "@antigravity-tether/shared";
@@ -400,7 +402,7 @@ function readLocalProxyConfig(): LocalProxyConfig {
   const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
     ? rawPort
     : DEFAULT_LOCAL_PROXY_PORT;
-  const type: LocalProxyType = rawType === "socks5" ? "socks5" : "http";
+  const type: LocalProxyType = normalizeLocalProxyType(rawType);
 
   return { host, port, type };
 }
@@ -431,16 +433,27 @@ function validateConnectPayload(raw: unknown): ConnectTunnelPayload {
   const rawLocalProxy = obj["localProxy"];
   if (typeof rawLocalProxy === "object" && rawLocalProxy !== null) {
     const lp = rawLocalProxy as Record<string, unknown>;
-    if (
-      typeof lp["host"] === "string" &&
-      typeof lp["port"] === "number" &&
-      (lp["type"] === "http" || lp["type"] === "socks5")
-    ) {
-      localProxy = {
-        host: lp["host"],
-        port: lp["port"],
-        type: lp["type"],
-      };
+    if (isLocalProxyType(lp["type"])) {
+      const hasValidHost = typeof lp["host"] === "string" && lp["host"].trim().length > 0;
+      const hasValidPort =
+        typeof lp["port"] === "number" &&
+        Number.isInteger(lp["port"]) &&
+        lp["port"] >= 1 &&
+        lp["port"] <= 65535;
+      if (lp["type"] === "direct") {
+        const fallback = readLocalProxyConfig();
+        localProxy = {
+          host: hasValidHost ? (lp["host"] as string).trim() : fallback.host,
+          port: hasValidPort ? (lp["port"] as number) : fallback.port,
+          type: "direct",
+        };
+      } else if (hasValidHost && hasValidPort) {
+        localProxy = {
+          host: (lp["host"] as string).trim(),
+          port: lp["port"] as number,
+          type: lp["type"],
+        };
+      }
     }
   }
 
@@ -453,7 +466,7 @@ function validateConnectPayload(raw: unknown): ConnectTunnelPayload {
   };
 }
 
-function validateLocalProxyConfig(raw: unknown): LocalProxyConfig {
+function validateLocalProxyConfig(raw: unknown, fallback?: LocalProxyConfig): LocalProxyConfig {
   if (typeof raw !== "object" || raw === null) {
     throw new Error("Invalid localProxy payload: expected object");
   }
@@ -462,14 +475,30 @@ function validateLocalProxyConfig(raw: unknown): LocalProxyConfig {
   const rawPort = obj["port"];
   const rawType = obj["type"];
 
+  if (!isLocalProxyType(rawType)) {
+    throw new Error('Invalid localProxy payload: type must be "http", "socks5", or "direct"');
+  }
+
+  if (rawType === "direct") {
+    const base = fallback ?? readLocalProxyConfig();
+    const host =
+      typeof rawHost === "string" && rawHost.trim().length > 0 ? rawHost.trim() : base.host;
+    const port =
+      typeof rawPort === "number" && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+        ? rawPort
+        : base.port;
+    return {
+      host,
+      port,
+      type: "direct",
+    };
+  }
+
   if (typeof rawHost !== "string" || rawHost.trim().length === 0) {
     throw new Error("Invalid localProxy payload: host must be a non-empty string");
   }
   if (typeof rawPort !== "number" || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
     throw new Error("Invalid localProxy payload: port must be an integer between 1 and 65535");
-  }
-  if (rawType !== "http" && rawType !== "socks5") {
-    throw new Error("Invalid localProxy payload: type must be \"http\" or \"socks5\"");
   }
 
   return {
@@ -540,12 +569,15 @@ export function activate(context: vscode.ExtensionContext): void {
   ): string => {
     const isZh = resolveLocale(lang) === "zh";
     const proxy = readLocalProxyConfig();
-    const proxyEndpoint = `${proxy.type}://${proxy.host}:${proxy.port}`;
+    const isDirectProxy = proxy.type === "direct";
+    const proxyEndpoint = isDirectProxy
+      ? t(lang, "localProxy.directLabel")
+      : `${proxy.type}://${proxy.host}:${proxy.port}`;
 
     let stateSummary: string;
     if (remoteState?.disabled) {
       stateSummary = isZh ? "已停用" : "Disabled";
-    } else if (localProxyReachable === false) {
+    } else if (!isDirectProxy && localProxyReachable === false) {
       stateSummary = isZh ? "本地代理不可用" : "Local proxy down";
     } else if (remoteMissing) {
       stateSummary = isZh ? "远端未安装" : "Remote missing";
@@ -631,13 +663,14 @@ export function activate(context: vscode.ExtensionContext): void {
       remoteState?.routingMode === "domain";
     const remoteActive =
       remoteContacted || vscode.extensions.getExtension(REMOTE_EXTENSION_ID) !== undefined;
+    const isDirectProxy = readLocalProxyConfig().type === "direct";
 
     let text: string;
     let isWarning = false;
 
     if (remoteState?.disabled) {
       text = `$(circle-slash) ${t(lang, "statusBar.disabled")}`;
-    } else if (localProxyReachable === false) {
+    } else if (!isDirectProxy && localProxyReachable === false) {
       text = `$(warning) ${t(lang, "statusBar.localProxyDown")}`;
       isWarning = true;
     } else if (remoteMissing) {
@@ -905,12 +938,27 @@ export function activate(context: vscode.ExtensionContext): void {
         const lp = obj["localProxy"];
         if (typeof lp === "object" && lp !== null) {
           const lpo = lp as Record<string, unknown>;
-          if (
-            typeof lpo["host"] === "string" &&
-            typeof lpo["port"] === "number" &&
-            (lpo["type"] === "http" || lpo["type"] === "socks5")
-          ) {
-            overrideProxy = { host: lpo["host"], port: lpo["port"], type: lpo["type"] };
+          if (isLocalProxyType(lpo["type"])) {
+            const hasValidHost = typeof lpo["host"] === "string" && lpo["host"].trim().length > 0;
+            const hasValidPort =
+              typeof lpo["port"] === "number" &&
+              Number.isInteger(lpo["port"]) &&
+              lpo["port"] >= 1 &&
+              lpo["port"] <= 65535;
+            if (lpo["type"] === "direct") {
+              const fallback = readLocalProxyConfig();
+              overrideProxy = {
+                host: hasValidHost ? (lpo["host"] as string).trim() : fallback.host,
+                port: hasValidPort ? (lpo["port"] as number) : fallback.port,
+                type: "direct",
+              };
+            } else if (hasValidHost && hasValidPort) {
+              overrideProxy = {
+                host: (lpo["host"] as string).trim(),
+                port: lpo["port"] as number,
+                type: lpo["type"],
+              };
+            }
           }
         }
       }
@@ -922,15 +970,22 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(CMD_LOCAL_UPDATE_PROXY, async (rawProxy: unknown) => {
       remoteContacted = true;
       remoteMissing = false;
-      const nextConfig = validateLocalProxyConfig(rawProxy);
+      const current = readLocalProxyConfig();
+      const parsed = validateLocalProxyConfig(rawProxy, current);
+      const nextConfig: LocalProxyConfig =
+        parsed.type === "direct"
+          ? { type: "direct", host: current.host, port: current.port }
+          : parsed;
       proxyConfigRevision += 1;
       const rev = proxyConfigRevision;
       const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
       suppressConfigEventsDepth += 1;
       try {
         await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
-        await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
-        await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+        if (nextConfig.type !== "direct") {
+          await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
+          await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+        }
       } finally {
         suppressConfigEventsDepth -= 1;
       }
@@ -1026,50 +1081,62 @@ export function activate(context: vscode.ExtensionContext): void {
           description: isZh ? "SOCKS5 (RFC 1928) 代理" : "SOCKS5 (RFC 1928) proxy",
           picked: current.type === "socks5",
         },
+        {
+          label: "direct",
+          description: isZh
+            ? "直连本机网络栈（适用于 TUN / VPN / 本机可直连）"
+            : "Direct via local OS network stack (for TUN / VPN / direct access)",
+          picked: current.type === "direct",
+        },
       ],
       {
         title: t(vscode.env.language, "quickPick.configureLocalProxy"),
-        placeHolder: isZh ? "选择本地上游代理协议" : "Select local upstream proxy protocol",
+        placeHolder: isZh ? "选择本地上游代理或直连模式" : "Select local outbound proxy or direct mode",
       },
     );
     if (!pickedType) {
       return;
     }
 
-    const hostInput = await vscode.window.showInputBox({
-      title: t(vscode.env.language, "quickPick.configureLocalProxy"),
-      prompt: isZh ? "输入本地代理主机名或 IP" : "Enter local proxy host or IP address",
-      value: current.host,
-      validateInput: (val) => {
-        if (val.trim().length === 0) {
-          return isZh ? "主机名不能为空" : "Host cannot be empty";
-        }
-        return undefined;
-      },
-    });
-    if (hostInput === undefined) {
-      return;
-    }
+    const nextType: LocalProxyType = normalizeLocalProxyType(pickedType.label);
+    let nextHost = current.host;
+    let nextPort = current.port;
 
-    const portInput = await vscode.window.showInputBox({
-      title: t(vscode.env.language, "quickPick.configureLocalProxy"),
-      prompt: isZh ? "输入本地代理端口 (1-65535)" : "Enter local proxy port (1-65535)",
-      value: String(current.port),
-      validateInput: (val) => {
-        const n = Number(val.trim());
-        if (!Number.isInteger(n) || n < 1 || n > 65535) {
-          return isZh ? "端口必须是 1 到 65535 之间的整数" : "Port must be an integer between 1 and 65535";
-        }
-        return undefined;
-      },
-    });
-    if (portInput === undefined) {
-      return;
-    }
+    if (nextType !== "direct") {
+      const hostInput = await vscode.window.showInputBox({
+        title: t(vscode.env.language, "quickPick.configureLocalProxy"),
+        prompt: isZh ? "输入本地代理主机名或 IP" : "Enter local proxy host or IP address",
+        value: current.host,
+        validateInput: (val) => {
+          if (val.trim().length === 0) {
+            return isZh ? "主机名不能为空" : "Host cannot be empty";
+          }
+          return undefined;
+        },
+      });
+      if (hostInput === undefined) {
+        return;
+      }
 
-    const nextType: LocalProxyType = pickedType.label === "socks5" ? "socks5" : "http";
-    const nextHost = hostInput.trim();
-    const nextPort = Number(portInput.trim());
+      const portInput = await vscode.window.showInputBox({
+        title: t(vscode.env.language, "quickPick.configureLocalProxy"),
+        prompt: isZh ? "输入本地代理端口 (1-65535)" : "Enter local proxy port (1-65535)",
+        value: String(current.port),
+        validateInput: (val) => {
+          const n = Number(val.trim());
+          if (!Number.isInteger(n) || n < 1 || n > 65535) {
+            return isZh ? "端口必须是 1 到 65535 之间的整数" : "Port must be an integer between 1 and 65535";
+          }
+          return undefined;
+        },
+      });
+      if (portInput === undefined) {
+        return;
+      }
+
+      nextHost = hostInput.trim();
+      nextPort = Number(portInput.trim());
+    }
 
     const nextConfig: LocalProxyConfig = {
       type: nextType,
@@ -1083,8 +1150,10 @@ export function activate(context: vscode.ExtensionContext): void {
     suppressConfigEventsDepth += 1;
     try {
       await cfg.update("localProxyType", nextConfig.type, vscode.ConfigurationTarget.Global);
-      await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
-      await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+      if (nextConfig.type !== "direct") {
+        await cfg.update("localProxyHost", nextConfig.host, vscode.ConfigurationTarget.Global);
+        await cfg.update("localProxyPort", nextConfig.port, vscode.ConfigurationTarget.Global);
+      }
     } finally {
       suppressConfigEventsDepth -= 1;
     }
@@ -1096,10 +1165,16 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     });
 
-    const endpoint = `${nextType}://${nextHost}:${nextPort}`;
-    void vscode.window.showInformationMessage(
-      t(vscode.env.language, "notify.configUpdated", { endpoint }),
-    );
+    if (nextType === "direct") {
+      void vscode.window.showInformationMessage(
+        t(vscode.env.language, "notify.configUpdatedDirect"),
+      );
+    } else {
+      const endpoint = `${nextType}://${nextHost}:${nextPort}`;
+      void vscode.window.showInformationMessage(
+        t(vscode.env.language, "notify.configUpdated", { endpoint }),
+      );
+    }
   };
 
   context.subscriptions.push(

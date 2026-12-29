@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import {
   DEFAULT_CONFIG,
+  isLocalProxyType,
   resolveLocale,
   t,
   validateRemotePorts,
@@ -134,14 +135,24 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
           : "local-save";
       const cfg = raw["config"];
       if (!isRecord(cfg)) return null;
-      const proxyType: LocalProxyType | null =
-        cfg["type"] === "http" || cfg["type"] === "socks5" ? cfg["type"] : null;
-      const host = typeof cfg["host"] === "string" ? cfg["host"].trim() : "";
-      const port = Number(cfg["port"]);
-      if (!proxyType || host.length === 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
+      const proxyType: LocalProxyType | null = isLocalProxyType(cfg["type"]) ? cfg["type"] : null;
+      if (!proxyType) {
         return null;
       }
-      return { type, requestId, config: { type: proxyType, host, port } };
+      const rawHost = typeof cfg["host"] === "string" ? cfg["host"].trim() : "";
+      const rawPort = Number(cfg["port"]);
+      if (proxyType === "direct") {
+        const host = rawHost.length > 0 ? rawHost : DEFAULT_CONFIG.localProxyHost;
+        const port =
+          Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+            ? rawPort
+            : DEFAULT_CONFIG.localProxyPort;
+        return { type, requestId, config: { type: "direct", host, port } };
+      }
+      if (rawHost.length === 0 || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+        return null;
+      }
+      return { type, requestId, config: { type: proxyType, host: rawHost, port: rawPort } };
     }
     case "saveRemoteSettings": {
       const requestId =
@@ -248,7 +259,17 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       : "Only proxyDomains targets route via tunnel; other hosts go direct",
 
     lblLocalProxy: isZh ? "本地上游代理" : "Local Upstream Proxy",
+    optDirect: isZh ? "直连 / TUN" : "Direct / TUN",
+    hintDirectProxy: isZh
+      ? "直接走本机系统网络栈（适用于 TUN / VPN / 本机可直连）"
+      : "Uses local OS network stack directly (for TUN / VPN / direct access)",
     btnSaveLocal: isZh ? "保存并探测" : "Save & Probe",
+    btnSaveLocalDirect: isZh ? "保存" : "Save",
+    directEndpoint: t(locale, "localProxy.directLabel"),
+    directReady: isZh ? "直连就绪" : "Direct",
+    diagLocalDirect: isZh
+      ? "直连（系统网络栈）— 已跳过本地代理端口检测"
+      : "Direct (system network stack) — local proxy port check skipped",
     lblLogLevel: isZh ? "远端日志级别" : "Remote Log Level",
     logOptInfo: isZh ? "info — 标准状态与异常（默认）" : "info — Standard status & errors (default)",
     logOptDebug: isZh ? "debug — 含逐条分流判定明细" : "debug — Includes per-request routing logs",
@@ -835,7 +856,7 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       outline: none;
       border-color: var(--t-accent);
     }
-    .w-proto { width: 96px; }
+    .w-proto { min-width: 112px; }
     .w-host { width: 155px; }
     .w-port { width: 88px; }
     .w-log { width: 240px; }
@@ -1058,9 +1079,11 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
             <select id="in-proxy-type" class="w-proto">
               <option value="http">HTTP</option>
               <option value="socks5">SOCKS5</option>
+              <option value="direct">${escapeHtml(labels.optDirect)}</option>
             </select>
             <input id="in-proxy-host" class="w-host mono" type="text" value="${DEFAULT_CONFIG.localProxyHost}" placeholder="127.0.0.1" />
             <input id="in-proxy-port" class="w-port mono" type="number" min="1" max="65535" value="${DEFAULT_CONFIG.localProxyPort}" />
+            <span id="direct-proxy-hint" class="inline-hint hidden">${escapeHtml(labels.hintDirectProxy)}</span>
             <button class="btn-primary" id="btn-save-local" type="button">${escapeHtml(labels.btnSaveLocal)}</button>
           </div>
         </div>
@@ -1271,6 +1294,14 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         $(prefix + "-down").textContent = formatBytes(b.bytesDown || 0);
       }
 
+      function syncLocalProxyInputVisibility() {
+        const isDirect = $("in-proxy-type").value === "direct";
+        $("in-proxy-host").classList.toggle("hidden", isDirect);
+        $("in-proxy-port").classList.toggle("hidden", isDirect);
+        $("direct-proxy-hint").classList.toggle("hidden", !isDirect);
+        $("btn-save-local").textContent = isDirect ? I18N.btnSaveLocalDirect : I18N.btnSaveLocal;
+      }
+
       function renderDiagnostics(report, running) {
         const emptyEl = $("diag-empty");
         const tableEl = $("diag-table");
@@ -1296,15 +1327,20 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         const checks = [];
         if (report.localProbe) {
           const lp = report.localProbe;
-          const ep = lp.localProxy
-            ? lp.localProxy.type + "://" + lp.localProxy.host + ":" + lp.localProxy.port
-            : "-";
+          const isDirect = Boolean(lp.localProxy && lp.localProxy.type === "direct");
+          const ep = isDirect
+            ? I18N.directEndpoint
+            : lp.localProxy
+              ? lp.localProxy.type + "://" + lp.localProxy.host + ":" + lp.localProxy.port
+              : "-";
           checks.push({
             label: I18N.ovLocalTitle,
             status: lp.ok ? "pass" : "fail",
-            detail: lp.ok
-              ? ep + " (" + I18N.reachable + (lp.latencyMs !== null ? ", " + lp.latencyMs + "ms" : "") + ")"
-              : ep + " (" + I18N.unreachable + (lp.error ? ": " + lp.error : "") + ")",
+            detail: isDirect
+              ? I18N.diagLocalDirect
+              : lp.ok
+                ? ep + " (" + I18N.reachable + (lp.latencyMs !== null ? ", " + lp.latencyMs + "ms" : "") + ")"
+                : ep + " (" + I18N.unreachable + (lp.error ? ": " + lp.error : "") + ")",
           });
         }
         if (report.remoteDiagnostics && Array.isArray(report.remoteDiagnostics.checks)) {
@@ -1378,7 +1414,9 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         const effectiveDomain = isDomainManual || isDomainFallback;
         const proxyAgentCmd = rs ? Boolean(rs.proxyAgentTerminal) : Boolean(cfg.proxyAgentTerminal);
         const connectedWindows = rs ? rs.connectedWindows : 0;
-        const localDown = Boolean(lp && !lp.ok);
+        const activeLocalProxy = (ls && ls.localProxy) || (lp && lp.localProxy) || null;
+        const isDirectLocal = Boolean(activeLocalProxy && activeLocalProxy.type === "direct");
+        const localDown = Boolean(!isDirectLocal && lp && !lp.ok);
 
         // Header status pill
         const headerPill = $("header-pill");
@@ -1449,9 +1487,11 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           I18N.ovBootQueuePrefix + ": " + String(rs ? rs.queuedBootRequests : 0);
 
         // Overview tile 2: Local Upstream Proxy
-        const activeLocalProxy = (ls && ls.localProxy) || (lp && lp.localProxy) || null;
         const ovLocalPill = $("ov-local-pill");
-        if (lp) {
+        if (isDirectLocal) {
+          ovLocalPill.className = "pill pill-pass";
+          ovLocalPill.textContent = I18N.directReady;
+        } else if (lp) {
           if (lp.ok) {
             ovLocalPill.className = "pill pill-pass";
             ovLocalPill.textContent =
@@ -1464,10 +1504,13 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           ovLocalPill.className = "pill pill-neutral";
           ovLocalPill.textContent = I18N.unknown;
         }
-        $("ov-local-val").textContent = activeLocalProxy
-          ? activeLocalProxy.type + "://" + activeLocalProxy.host + ":" + activeLocalProxy.port
-          : I18N.unknown;
+        $("ov-local-val").textContent = isDirectLocal
+          ? I18N.directEndpoint
+          : activeLocalProxy
+            ? activeLocalProxy.type + "://" + activeLocalProxy.host + ":" + activeLocalProxy.port
+            : I18N.unknown;
         $("ov-local-sub").textContent = ls ? I18N.ovWorkerRunning : I18N.ovWorkerUnknown;
+        $("btn-probe").classList.toggle("hidden", isDirectLocal);
 
         // Overview tile 3: Remote Proxy & Classifier
         const proxyPort = (rs && rs.proxyPort) || cfg.remoteProxyPort || DEFAULTS.remoteProxyPort;
@@ -1541,6 +1584,7 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
           $("in-proxy-type").value = activeLocalProxy.type || DEFAULTS.localProxyType;
           $("in-proxy-host").value = activeLocalProxy.host || DEFAULTS.localProxyHost;
           $("in-proxy-port").value = String(activeLocalProxy.port || DEFAULTS.localProxyPort);
+          syncLocalProxyInputVisibility();
         }
 
         // Settings Row 4: Remote Log Level
@@ -1635,15 +1679,22 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       $("toggle-agent-cmd").addEventListener("change", (e) => {
         vscode.postMessage({ type: "toggleTerminalProxy", enabled: Boolean(e.target.checked) });
       });
+      $("in-proxy-type").addEventListener("change", syncLocalProxyInputVisibility);
+
       $("btn-save-local").addEventListener("click", () => {
         if (pendingLocalSaveId !== null) return;
         const type = $("in-proxy-type").value;
-        const host = $("in-proxy-host").value.trim();
-        const port = Number($("in-proxy-port").value);
-        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        const rawHost = $("in-proxy-host").value.trim();
+        const rawPort = Number($("in-proxy-port").value);
+        if (type !== "direct" && (!rawHost || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535)) {
           showToast(I18N.toastInvalidLocal);
           return;
         }
+        const host = rawHost || DEFAULTS.localProxyHost;
+        const port =
+          Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+            ? rawPort
+            : DEFAULTS.localProxyPort;
         // L1 / L2: Capture edit revision and keep localFormDirty intact until host confirms matching saveResult
         const requestId = "local-" + (++saveSeq);
         pendingLocalSaveId = requestId;
@@ -1873,18 +1924,25 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
           .onSaveLocalProxy(msg.config)
           .then(
             (probe) => {
-              const ep = `${msg.config.type}://${msg.config.host}:${msg.config.port}`;
-              const text = probe?.ok
-                ? isZh
-                  ? `已保存本地代理 ${ep} 并探测可达${probe.latencyMs !== null ? `（${probe.latencyMs} ms）` : ""}`
-                  : `Saved local proxy ${ep} (reachable${probe.latencyMs !== null ? `, ${probe.latencyMs} ms` : ""})`
-                : probe
+              let text: string;
+              if (msg.config.type === "direct") {
+                text = isZh
+                  ? "已切换为本地直连模式（走系统网络栈）"
+                  : "Switched to local Direct mode (system network stack)";
+              } else {
+                const ep = `${msg.config.type}://${msg.config.host}:${msg.config.port}`;
+                text = probe?.ok
                   ? isZh
-                    ? `已保存本地代理 ${ep}，但探测不可达${probe.error ? `：${probe.error}` : ""}`
-                    : `Saved local proxy ${ep}, but probe failed${probe.error ? `: ${probe.error}` : ""}`
-                  : isZh
-                    ? `已保存本地代理 ${ep}`
-                    : `Saved local proxy ${ep}`;
+                    ? `已保存本地代理 ${ep} 并探测可达${probe.latencyMs !== null ? `（${probe.latencyMs} ms）` : ""}`
+                    : `Saved local proxy ${ep} (reachable${probe.latencyMs !== null ? `, ${probe.latencyMs} ms` : ""})`
+                  : probe
+                    ? isZh
+                      ? `已保存本地代理 ${ep}，但探测不可达${probe.error ? `：${probe.error}` : ""}`
+                      : `Saved local proxy ${ep}, but probe failed${probe.error ? `: ${probe.error}` : ""}`
+                    : isZh
+                      ? `已保存本地代理 ${ep}`
+                      : `Saved local proxy ${ep}`;
+              }
               postSaveResult("local", msg.requestId, true, text);
             },
             (err: unknown) => {
@@ -1900,7 +1958,13 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
         break;
       case "probeLocalProxy":
         void bridge.onProbeLocalProxy().then((probe) => {
-          if (probe?.ok) {
+          if (probe?.localProxy.type === "direct") {
+            postToast(
+              isZh
+                ? "当前为直连模式（系统网络栈），无需探测本地代理端口"
+                : "Direct mode active (system network stack); no local proxy port to probe",
+            );
+          } else if (probe?.ok) {
             postToast(
               isZh
                 ? `本地代理探测完成：可达${probe.latencyMs !== null ? `（${probe.latencyMs} ms）` : ""}`

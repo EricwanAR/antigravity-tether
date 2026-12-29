@@ -7,6 +7,7 @@ import {
   DEFAULT_LOCAL_PROXY_TYPE,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PING_TIMEOUT_MS,
+  formatLocalProxyLogLabel,
   MuxProtocolError,
   MuxSession,
   PROTOCOL_VERSION,
@@ -264,7 +265,7 @@ export class LocalTunnelWorker extends EventEmitter<LocalTunnelWorkerEventMap> {
     };
     this.log(
       "info",
-      `Updated local upstream proxy to ${this.localProxy.type}://${this.localProxy.host}:${this.localProxy.port}`,
+      `Updated local upstream to ${formatLocalProxyLogLabel(this.localProxy)}`,
     );
     this.emitStateChanged("localProxyUpdated");
   }

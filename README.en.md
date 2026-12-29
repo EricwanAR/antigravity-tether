@@ -16,7 +16,7 @@
 
 ---
 
-When developing over Remote-SSH on hosts without direct access to Google or Antigravity services, **Antigravity Tether** bridges your local HTTP / SOCKS5 proxy into the remote host over the IDE's native port-forwarding channel. It keeps `agy` and core IDE services connected out of the box while letting remote terminal commands use full native server bandwidth by default.
+When developing over Remote-SSH on hosts without direct access to Google or Antigravity services, **Antigravity Tether** bridges your local HTTP / SOCKS5 proxy or local OS network stack (TUN / VPN / direct network) into the remote host over the IDE's native port-forwarding channel. It keeps `agy` and core IDE services connected out of the box while letting remote terminal commands use full native server bandwidth by default.
 
 ## Why Antigravity Tether
 
@@ -30,7 +30,7 @@ When developing over Remote-SSH on hosts without direct access to Google or Anti
 
 ## Quick Start
 
-> **Prerequisites**: Antigravity IDE `>= 2.6.0` and a running local HTTP or SOCKS5 proxy (default `127.0.0.1:7890`).
+> **Prerequisites**: Antigravity IDE `>= 2.6.0` and either a running local HTTP / SOCKS5 proxy (default `127.0.0.1:7890`) or a local machine with TUN / VPN / direct access to Google and Antigravity services (switchable to `Direct / TUN` mode in the Control Panel).
 
 ### 1. Download the VSIX packages
 
@@ -50,7 +50,7 @@ Keep both `.vsix` files on your **local machine** — no manual `scp` to the rem
 
 ### 3. Start using it
 
-- If your local proxy is not at `http://127.0.0.1:7890`, click `Agy Tether:` in the bottom-left status bar to edit the host, port, and protocol (`http` / `socks5`) inline.
+- If your local proxy is not at `http://127.0.0.1:7890`, or if your local machine uses TUN / VPN / direct internet access, click `Agy Tether:` in the bottom-left status bar to switch between `HTTP`, `SOCKS5`, and `Direct / TUN` inline.
 - On the very first cold start, if a notification mentions that `agy` started before the proxy was ready, click **Reload Window** once; subsequent connections to that host work without reloading.
 
 ---
@@ -70,9 +70,9 @@ Most settings can be changed directly in the Control Panel or under `antigravity
 
 | Setting | Scope | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `antigravityTether.localProxyHost` | Local | `"127.0.0.1"` | Local upstream proxy host |
-| `antigravityTether.localProxyPort` | Local | `7890` | Local upstream proxy port |
-| `antigravityTether.localProxyType` | Local | `"http"` | Local upstream proxy protocol (`http` / `socks5`) |
+| `antigravityTether.localProxyHost` | Local | `"127.0.0.1"` | Local upstream proxy host (ignored when `localProxyType` is `direct`) |
+| `antigravityTether.localProxyPort` | Local | `7890` | Local upstream proxy port (ignored when `localProxyType` is `direct`) |
+| `antigravityTether.localProxyType` | Local | `"http"` | Local outbound mode (`http` / `socks5` / `direct` for local OS network stack / TUN / VPN) |
 | `antigravityTether.routingMode` | Remote | `"auto"` | `auto` prefers Linux `/proc` process detection (auto-falls back to domain rules); `domain` routes strictly by domain lists |
 | `antigravityTether.proxyAgentTerminal` | Remote | `false` | In `/proc` mode, toggles **Proxy Agent Commands**; in Domain Mode, acts as **Global Proxy** (instant effect) |
 | `antigravityTether.remoteProxyPort` | Remote | `17890` | Remote local proxy port (configured as Machine `http.proxy`) |
@@ -122,7 +122,7 @@ flowchart LR
   subgraph Local["Local Machine"]
     IDE["Local Antigravity IDE"] --> LExt["tether-local (UI / Status Bar)"]
     LExt --> LWorker["local-tunnel-worker (Subprocess)"]
-    LWorker -->|"HTTP / SOCKS5"| LProxy["Local Proxy (127.0.0.1:7890)"]
+    LWorker -->|"HTTP / SOCKS5 / Direct (OS Stack)"| LProxy["Local Proxy or Local TUN / Direct Egress"]
   end
 
   subgraph Remote["Remote SSH Host (Linux)"]
@@ -144,7 +144,7 @@ All proxy data-plane traffic runs inside isolated Node.js worker subprocesses ov
 <summary><strong>Logs & Troubleshooting</strong></summary>
 
 - **Logs**: Open `Antigravity Tether (Remote)` or `Antigravity Tether (Local)` in the Output panel. The remote daemon also writes rotating `0600` logs (2 MiB cap) inside a per-user `0700` directory at `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`.
-- **Local proxy unreachable**: Run **Diagnostics** from the Control Panel to verify your local proxy port (default `7890`) and protocol (`http` / `socks5`).
+- **Local proxy unreachable**: Run **Diagnostics** from the Control Panel to verify your local proxy port (default `7890`) and protocol (`http` / `socks5`), or switch to `Direct / TUN` (`direct`) mode if your local machine uses TUN / VPN / direct access.
 - **Symlinked `.gemini` or restricted containers**: Symlinked `~/.gemini` mounts are resolved automatically via `realpath`. If `/proc` is restricted (e.g. `hidepid`), the daemon automatically falls back to Domain Mode and indicates this in the panel.
 
 </details>

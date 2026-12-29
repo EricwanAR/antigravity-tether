@@ -3,7 +3,7 @@
  */
 
 import { join } from "node:path";
-import type { LogLevel, RoutingMode } from "./types.ts";
+import type { LocalProxyConfig, LocalProxyType, LogLevel, RoutingMode } from "./types.ts";
 
 export const PUBLISHER = "ericwanar" as const;
 export const LOCAL_EXTENSION_ID = "ericwanar.antigravity-tether-local" as const;
@@ -40,7 +40,22 @@ export const CONFIG_SECTION = "antigravityTether" as const;
 
 export const DEFAULT_LOCAL_PROXY_HOST = "127.0.0.1" as const;
 export const DEFAULT_LOCAL_PROXY_PORT = 7890 as const;
-export const DEFAULT_LOCAL_PROXY_TYPE = "http" as const;
+export const DEFAULT_LOCAL_PROXY_TYPE: LocalProxyType = "http";
+
+export function isLocalProxyType(value: unknown): value is LocalProxyType {
+  return value === "http" || value === "socks5" || value === "direct";
+}
+
+export function normalizeLocalProxyType(value: unknown): LocalProxyType {
+  return isLocalProxyType(value) ? value : DEFAULT_LOCAL_PROXY_TYPE;
+}
+
+export function formatLocalProxyLogLabel(config: LocalProxyConfig): string {
+  if (config.type === "direct") {
+    return "direct (system network)";
+  }
+  return `${config.type}://${config.host}:${config.port}`;
+}
 
 export const DEFAULT_REMOTE_PROXY_PORT = 17890 as const;
 /** Fixed default remote tunnel port (never use random listen(0)). */

@@ -1,10 +1,10 @@
 {
-  "description": "Local UI companion for Antigravity Tether: bridges remote SSH IDE/Agy traffic to your local HTTP or SOCKS5 proxy over a reverse binary tunnel.",
+  "description": "Local UI companion for Antigravity Tether: bridges remote SSH IDE/Agy traffic to your local HTTP/SOCKS5 proxy or local OS network stack (TUN/VPN/direct) over a reverse binary tunnel.",
   "command.configureLocalProxy.title": "Configure Local Proxy",
   "command.localStatus.title": "Show Local Tunnel Status",
   "command.showLocalLogs.title": "View Local Logs",
   "config.title": "Antigravity Tether (Local)",
-  "config.localProxyHost.description": "Hostname or IP address of the local upstream proxy (default: 127.0.0.1).",
-  "config.localProxyPort.description": "TCP port of the local upstream proxy (default: 7890).",
-  "config.localProxyType.description": "Protocol of the local upstream proxy (http or socks5)."
+  "config.localProxyHost.description": "Hostname or IP address of the local upstream proxy (default: 127.0.0.1; ignored when localProxyType is direct).",
+  "config.localProxyPort.description": "TCP port of the local upstream proxy (default: 7890; ignored when localProxyType is direct).",
+  "config.localProxyType.description": "Local outbound mode: http (HTTP/CONNECT proxy), socks5 (SOCKS5 proxy), or direct (use local OS network stack directly for TUN/VPN/direct access)."
 }

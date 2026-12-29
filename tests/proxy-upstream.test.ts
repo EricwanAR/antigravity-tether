@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LocalTunnelWorker } from "../packages/local/src/worker/local-tunnel-worker.ts";
 import {
+  connectDirect,
+  connectUpstream,
   connectViaHttpProxy,
   connectViaSocks5Proxy,
   createHttpAbsoluteToOriginTransform,
@@ -354,7 +356,7 @@ function sendProxyPlainHttp(
 }
 
 async function setupDaemonAndWorker(options: {
-  localProxy: { host: string; port: number; type: "http" | "socks5" };
+  localProxy: { host: string; port: number; type: "http" | "socks5" | "direct" };
   tunnelUriHost?: string;
   reconnectBaseDelayMs?: number;
 }) {
@@ -854,6 +856,182 @@ describe("proxy upstream routing (HTTP & SOCKS5)", () => {
       assert.equal(httpsErr.code, "UNSUPPORTED_HTTPS_PROXY_REQUEST");
     } finally {
       await Promise.all([closeServer(rejectTargetSocks), closeServer(badGreetingSocks)]);
+    }
+  });
+
+  it("direct mode forwards L4 CONNECT binary and plain HTTP GET/POST via local OS stack without any local proxy", async () => {
+    const echo = await startBinaryEchoServer();
+    const target = await startHttpTargetServer();
+
+    // Closed port proves direct mode never dials localProxyHost:localProxyPort
+    const unused = net.createServer();
+    const deadPort = await listen(unused);
+    await closeServer(unused);
+
+    const env = await setupDaemonAndWorker({
+      localProxy: { host: "127.0.0.1", port: deadPort, type: "direct" },
+    });
+
+    try {
+      // Raw TLS-like ClientHello bytes via CONNECT
+      const tlsLike = Buffer.from([
+        0x16, 0x03, 0x03, 0x00, 0x10, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04,
+      ]);
+      const echoed = await sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", echo.port, tlsLike);
+      assert.deepEqual(echoed, tlsLike);
+
+      // Plain HTTP GET (absolute-form rewritten to origin-form, Proxy-Connection stripped)
+      const getRes = await sendProxyPlainHttp(
+        env.daemon.proxyPort,
+        "GET",
+        `http://127.0.0.1:${target.port}/direct-get?ok=1`,
+        undefined,
+        { "X-Direct": "yes", "Proxy-Connection": "keep-alive" },
+      );
+      assert.equal(getRes.statusCode, 200);
+      const getJson = JSON.parse(getRes.body) as { method: string; url: string; headers: Record<string, string> };
+      assert.equal(getJson.method, "GET");
+      assert.equal(getJson.url, "/direct-get?ok=1");
+      assert.equal(getJson.headers["x-direct"], "yes");
+      assert.equal(getJson.headers["proxy-connection"], undefined);
+
+      // Plain HTTP POST with body
+      const postRes = await sendProxyPlainHttp(
+        env.daemon.proxyPort,
+        "POST",
+        `http://127.0.0.1:${target.port}/direct-post`,
+        '{"mode":"direct"}',
+        { "Content-Type": "application/json" },
+      );
+      assert.equal(postRes.statusCode, 200);
+      const postJson = JSON.parse(postRes.body) as { method: string; body: string };
+      assert.equal(postJson.method, "POST");
+      assert.equal(postJson.body, '{"mode":"direct"}');
+
+      // Optional IPv6 bracketed literal check via connectDirect
+      const echo6 = net.createServer((s) => s.pipe(s));
+      let hasIpv6 = false;
+      try {
+        const p6 = await listen(echo6, "::1");
+        hasIpv6 = true;
+        const v6Conn = await connectDirect({ mode: "connect", host: "[::1]", port: p6 });
+        v6Conn.socket.destroy();
+      } catch {
+        assert.equal(hasIpv6, false);
+      } finally {
+        await closeServer(echo6);
+      }
+    } finally {
+      await env.cleanup();
+      await Promise.all([closeServer(echo.server), closeServer(target.server)]);
+    }
+  });
+
+  it("direct mode probe succeeds without dialing local proxy and per-target failure never marks localProxyUnreachable", async () => {
+    const unusedProxy = net.createServer();
+    const deadProxyPort = await listen(unusedProxy);
+    await closeServer(unusedProxy);
+
+    const unusedTarget = net.createServer();
+    const deadTargetPort = await listen(unusedTarget);
+    await closeServer(unusedTarget);
+
+    // 1. probeLocalProxy in direct mode succeeds immediately with latencyMs = null
+    const probe = await probeLocalProxy({ host: "127.0.0.1", port: deadProxyPort, type: "direct" });
+    assert.equal(probe.ok, true);
+    assert.equal(probe.tcpReachable, true);
+    assert.equal(probe.proxyHandshakeOk, true);
+    assert.equal(probe.latencyMs, null);
+    assert.equal(probe.error, null);
+    assert.equal(probe.localProxy.type, "direct");
+
+    // 2. connectUpstream in direct mode classifies closed target as non-localProxyUnreachable
+    let directErr: unknown;
+    try {
+      await connectUpstream(
+        { host: "127.0.0.1", port: deadProxyPort, type: "direct" },
+        { mode: "connect", host: "127.0.0.1", port: deadTargetPort },
+      );
+    } catch (err) {
+      directErr = err;
+    }
+    assert.ok(directErr instanceof UpstreamConnectError);
+    assert.equal(directErr.code, "DIRECT_CONNECT_FAILED");
+    assert.equal(isLocalProxyUnreachableError(directErr), false);
+
+    // 3. End-to-end through LocalTunnelWorker: target ECONNREFUSED must NOT emit localProxyUnreachable
+    const env = await setupDaemonAndWorker({
+      localProxy: { host: "127.0.0.1", port: deadProxyPort, type: "direct" },
+    });
+    const reasons: Array<string | undefined> = [];
+    env.worker.on("stateChanged", (_state, _status, reason) => {
+      reasons.push(reason);
+    });
+
+    try {
+      await assert.rejects(
+        () => sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", deadTargetPort, Buffer.from("fail")),
+        /CONNECT failed: HTTP\/1\.1 502/,
+      );
+      assert.equal(
+        reasons.includes("localProxyUnreachable"),
+        false,
+        `Direct per-target failure MUST NOT emit localProxyUnreachable, got: ${JSON.stringify(reasons)}`,
+      );
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("hot-switches an active tunnel from unreachable HTTP proxy to direct mode and back without reconnecting", async () => {
+    const echo = await startBinaryEchoServer();
+    const mockHttp = await startMockHttpProxy();
+
+    const unused = net.createServer();
+    const deadPort = await listen(unused);
+    await closeServer(unused);
+
+    const env = await setupDaemonAndWorker({
+      localProxy: { host: "127.0.0.1", port: deadPort, type: "http" },
+    });
+    const reasons: Array<string | undefined> = [];
+    env.worker.on("stateChanged", (_state, _status, reason) => {
+      reasons.push(reason);
+    });
+
+    try {
+      // Initial broken HTTP proxy triggers localProxyUnreachable
+      await assert.rejects(
+        () => sendProxyConnectAndEcho(env.daemon.proxyPort, "127.0.0.1", echo.port, Buffer.from("down")),
+        /CONNECT failed: HTTP\/1\.1 502/,
+      );
+      assert.equal(reasons.includes("localProxyUnreachable"), true);
+
+      // Hot-switch to direct without dropping tunnel
+      env.worker.updateLocalProxy({ host: "127.0.0.1", port: deadPort, type: "direct" });
+      assert.equal(env.worker.getStatus().state, "connected");
+      assert.equal(env.worker.getStatus().localProxy.type, "direct");
+
+      const directEchoed = await sendProxyConnectAndEcho(
+        env.daemon.proxyPort,
+        "127.0.0.1",
+        echo.port,
+        Buffer.from("via-direct-hot-switch"),
+      );
+      assert.equal(directEchoed.toString("utf8"), "via-direct-hot-switch");
+
+      // Hot-switch back to working HTTP proxy
+      env.worker.updateLocalProxy({ host: "127.0.0.1", port: mockHttp.port, type: "http" });
+      const httpEchoed = await sendProxyConnectAndEcho(
+        env.daemon.proxyPort,
+        "127.0.0.1",
+        echo.port,
+        Buffer.from("via-http-hot-switch"),
+      );
+      assert.equal(httpEchoed.toString("utf8"), "via-http-hot-switch");
+    } finally {
+      await env.cleanup();
+      await Promise.all([closeServer(echo.server), closeServer(mockHttp.server)]);
     }
   });
 });

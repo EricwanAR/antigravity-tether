@@ -16,7 +16,7 @@
 
 ---
 
-在 Remote-SSH 远程开发时，远程主机往往无法直连 Google / Antigravity 服务。**Antigravity Tether** 通过 IDE 原生端口转发通道将你本机的 HTTP / SOCKS5 代理安全桥接到远程开发机，让 `agy` 与 IDE 核心服务开箱即用，同时默认保留远程终端的原生服务器直连带宽。
+在 Remote-SSH 远程开发时，远程主机往往无法直连 Google / Antigravity 服务。**Antigravity Tether** 通过 IDE 原生端口转发通道将你本机的 HTTP / SOCKS5 代理或本机网络栈（TUN / VPN / 直连）安全桥接到远程开发机，让 `agy` 与 IDE 核心服务开箱即用，同时默认保留远程终端的原生服务器直连带宽。
 
 ## 为什么用它
 
@@ -30,7 +30,7 @@
 
 ## 快速开始
 
-> **前置条件**：Antigravity IDE `>= 2.6.0`，本机已运行可用的 HTTP 或 SOCKS5 代理（默认 `127.0.0.1:7890`）。
+> **前置条件**：Antigravity IDE `>= 2.6.0`，本机已运行可用的 HTTP / SOCKS5 代理（默认 `127.0.0.1:7890`），或本机处于 TUN 代理 / VPN / 可直连 Google 与 Antigravity 的网络环境（可在面板中切换为 `直连 / TUN` 模式）。
 
 ### 1. 获取安装包
 
@@ -50,7 +50,7 @@
 
 ### 3. 开始使用
 
-- 若本机代理不是默认的 `http://127.0.0.1:7890`，点击左下角 `Agy Tether:` 打开控制面板，直接修改本地代理地址、端口与协议（HTTP / SOCKS5）即可。
+- 若本机代理不是默认的 `http://127.0.0.1:7890`，或本机使用 TUN / VPN / 可直连外网，点击左下角 `Agy Tether:` 打开控制面板，在线切换为 HTTP / SOCKS5 或 `直连 / TUN` 模式即可。
 - 首次冷启动如果提示 `agy` 早于代理启动，按提示点一次 **Reload Window** 即可；后续重连该主机无需再重载。
 
 ---
@@ -70,9 +70,9 @@
 
 | 配置项 | 作用域 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `antigravityTether.localProxyHost` | Local | `"127.0.0.1"` | 本地代理监听地址 |
-| `antigravityTether.localProxyPort` | Local | `7890` | 本地代理监听端口 |
-| `antigravityTether.localProxyType` | Local | `"http"` | 本地代理协议（`http` / `socks5`） |
+| `antigravityTether.localProxyHost` | Local | `"127.0.0.1"` | 本地代理监听地址（`localProxyType` 为 `direct` 时忽略） |
+| `antigravityTether.localProxyPort` | Local | `7890` | 本地代理监听端口（`localProxyType` 为 `direct` 时忽略） |
+| `antigravityTether.localProxyType` | Local | `"http"` | 本地出口模式：`http` / `socks5` / `direct`（直连本机系统网络栈，适用于 TUN / VPN / 本机可直连） |
 | `antigravityTether.routingMode` | Remote | `"auto"` | 分流模式：`auto` 优先按 Linux `/proc` 识别进程（受限环境自动降级为域名模式）；`domain` 手动纯域名分流 |
 | `antigravityTether.proxyAgentTerminal` | Remote | `false` | `/proc` 模式下控制是否「代理 Agent 执行的命令」；域名模式下作为「全局代理」开关（即时生效） |
 | `antigravityTether.remoteProxyPort` | Remote | `17890` | 远端本地代理监听端口（自动写入 Machine 级 `http.proxy`） |
@@ -122,7 +122,7 @@ flowchart LR
   subgraph Local["本地机器 (Local)"]
     IDE["Local Antigravity IDE"] --> LExt["tether-local (UI / 状态栏)"]
     LExt --> LWorker["local-tunnel-worker (独立进程)"]
-    LWorker -->|"HTTP / SOCKS5"| LProxy["本地代理 (127.0.0.1:7890)"]
+    LWorker -->|"HTTP / SOCKS5 / Direct (OS 网络栈)"| LProxy["本地代理 或 本机 TUN / 直连出口"]
   end
 
   subgraph Remote["远程 SSH 主机 (Linux)"]
@@ -144,7 +144,7 @@ flowchart LR
 <summary><strong>日志与常见问题排查</strong></summary>
 
 - **查看日志**：在 Output 面板分别查看 `Antigravity Tether (Remote)` 与 `Antigravity Tether (Local)`；远端守护进程同时将轮转日志（单文件上限 2 MiB，权限 `0600`）写入当前用户独占的 `0700` 目录 `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`。
-- **本地代理不可达**：点击控制面板「运行诊断」检查本机代理端口（默认 `7890`）与协议类型（HTTP / SOCKS5）。
+- **本地代理不可达**：点击控制面板「运行诊断」检查本机代理端口（默认 `7890`）与协议类型（HTTP / SOCKS5）；若本机使用 TUN / VPN 或本身可直连，可直接切换为 `直连 / TUN`（`direct`）模式。
 - **Docker 软链接 `.gemini` 或受限容器**：软链接挂载的 `~/.gemini` 会自动解析真实路径识别 `agy`；若容器启用了 `hidepid` 限制读取 `/proc`，守护进程会自动降级为域名模式并在面板标示。
 
 </details>

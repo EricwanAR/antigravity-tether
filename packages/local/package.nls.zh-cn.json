@@ -1,10 +1,10 @@
 {
-  "description": "Antigravity Tether 本地 UI 扩展：通过反向二进制隧道将远端 SSH IDE/Agy 流量桥接到本机 HTTP 或 SOCKS5 代理。",
+  "description": "Antigravity Tether 本地 UI 扩展：通过反向二进制隧道将远端 SSH IDE/Agy 流量桥接到本机 HTTP/SOCKS5 代理或本机系统网络栈（TUN/VPN/直连）。",
   "command.configureLocalProxy.title": "配置本地代理",
   "command.localStatus.title": "查看本地隧道状态",
   "command.showLocalLogs.title": "查看本地日志",
   "config.title": "Antigravity Tether（本地）",
-  "config.localProxyHost.description": "本地上游代理的主机名或 IP 地址（默认：127.0.0.1）。",
-  "config.localProxyPort.description": "本地上游代理的 TCP 端口（默认：7890）。",
-  "config.localProxyType.description": "本地上游代理协议类型（http 或 socks5）。"
+  "config.localProxyHost.description": "本地上游代理的主机名或 IP 地址（默认：127.0.0.1；localProxyType 为 direct 时忽略）。",
+  "config.localProxyPort.description": "本地上游代理的 TCP 端口（默认：7890；localProxyType 为 direct 时忽略）。",
+  "config.localProxyType.description": "本地出口模式：http（HTTP/CONNECT 代理）、socks5（SOCKS5 代理）或 direct（直接走本机系统网络栈，适用于 TUN/VPN/本机可直连）。"
 }

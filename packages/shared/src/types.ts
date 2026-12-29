@@ -2,7 +2,7 @@
  * Shared domain types for Antigravity Tether control plane, daemon, worker, and diagnostics.
  */
 
-export type LocalProxyType = "http" | "socks5";
+export type LocalProxyType = "http" | "socks5" | "direct";
 
 export type RoutingMode = "auto" | "domain";
 

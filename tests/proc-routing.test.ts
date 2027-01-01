@@ -461,8 +461,7 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
     });
     const targetPort = await listen(target);
 
-    // Isolate homeDir from real host ~/.gemini processes so diagnostics trackedCorePids
-    // (capped at 8 summary entries) deterministically includes this test's process.pid.
+    // Isolate homeDir from real host ~/.gemini processes during diagnostics checks
     const classifier = new ProcClassifier({ forceUnavailable: false, homeDir: dir });
     const daemon = new RemoteProxyDaemon({
       remoteProxyPort: 0,
@@ -554,7 +553,11 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       const procCheck = diagReply.result.checks.find((c) => c.id === "procClassifier");
       assert.ok(procCheck, "Expected procClassifier check in diagnostics");
       assert.ok(procCheck.detail.includes("gemini=["), `Expected gemini path details, got: ${procCheck.detail}`);
-      assert.ok(procCheck.detail.includes(String(process.pid)), `Expected tracked PID ${process.pid} in: ${procCheck.detail}`);
+      assert.ok(procCheck.detail.includes("core PID(s):"), `Expected core PID summary, got: ${procCheck.detail}`);
+      assert.ok(
+        classifier.getDiagnosticInfo().trackedCorePids.some((e) => e.pid === process.pid),
+        `Expected registered window PID ${process.pid} to be tracked in classifier diagnostics`,
+      );
     } finally {
       udsSock?.destroy();
       await daemon.shutdown("test-done");

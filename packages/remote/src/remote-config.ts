@@ -1,4 +1,3 @@
-import type net from "node:net";
 import * as vscode from "vscode";
 import {
   CONFIG_SECTION,
@@ -13,15 +12,11 @@ import {
   validateRemotePorts,
 } from "@antigravity-tether/shared";
 import type {
-  ConnectTunnelResult,
-  DaemonToRemoteExtMessage,
-  LocalProbeResult,
-  LocalWorkerStatus,
   ProxyConflictReason,
   RemoteRuntimeConfig,
 } from "@antigravity-tether/shared";
 import type { EnsureRemoteDaemonOptions } from "./early-bind.ts";
-import type { createTetherPanel, RemoteSettingsUpdate } from "./panel.ts";
+import type { RemoteSettingsUpdate } from "./panel.ts";
 
 declare const __ANTIGRAVITY_TETHER_VERSION__: string | undefined;
 
@@ -66,26 +61,6 @@ export interface WrittenSettingSnapshot {
   globalValue: unknown;
   /** Exact `globalValue` written/observed in Global scope for ownership verification during rollback (M3). */
   writtenGlobalValue: unknown;
-}
-
-export interface LocalGetStatusEnvelope {
-  ok?: boolean;
-  status?: LocalWorkerStatus;
-  lastProbe?: LocalProbeResult | null;
-  probe?: LocalProbeResult | null;
-  error?: string;
-}
-
-export type WelcomeMessage = Extract<DaemonToRemoteExtMessage, { type: "WELCOME" }>;
-
-export interface PanelModuleExports {
-  createTetherPanel: typeof createTetherPanel;
-}
-
-export interface PendingIpcRequest {
-  resolve: (msg: DaemonToRemoteExtMessage) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
 }
 
 export class DaemonPortMismatchError extends Error {
@@ -154,78 +129,6 @@ export function resolveExtensionVersionFromContext(context: vscode.ExtensionCont
   return typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
     ? __ANTIGRAVITY_TETHER_VERSION__
     : "0.4.0";
-}
-
-export function waitSocketClose(sock: net.Socket, timeoutMs = 500): Promise<void> {
-  if (sock.destroyed) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    const done = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      sock.off("close", done);
-      resolve();
-    };
-    const timer = setTimeout(done, timeoutMs);
-    timer.unref?.();
-    sock.once("close", done);
-  });
-}
-
-export function unwrapLocalStatusResponse(raw: unknown): {
-  ok: boolean;
-  status: LocalWorkerStatus | null;
-  lastProbe: LocalProbeResult | null;
-  error?: string;
-} {
-  if (!isRecord(raw)) {
-    return { ok: false, status: null, lastProbe: null };
-  }
-  const envelope = raw as LocalGetStatusEnvelope;
-  const rawProbe = envelope.lastProbe ?? envelope.probe;
-  const probe =
-    isRecord(rawProbe) && typeof rawProbe["ok"] === "boolean"
-      ? (rawProbe as unknown as LocalProbeResult)
-      : null;
-
-  if (isRecord(envelope.status) && typeof envelope.status["state"] === "string") {
-    return {
-      ok: envelope.ok !== false,
-      status: envelope.status,
-      lastProbe: probe,
-      error: typeof envelope.error === "string" ? envelope.error : undefined,
-    };
-  }
-  if (typeof raw["state"] === "string" && isRecord(raw["localProxy"])) {
-    return { ok: true, status: raw as unknown as LocalWorkerStatus, lastProbe: null };
-  }
-  return {
-    ok: envelope.ok === true,
-    status: null,
-    lastProbe: probe,
-    error: typeof envelope.error === "string" ? envelope.error : undefined,
-  };
-}
-
-export function parseConnectTunnelResult(raw: unknown): ConnectTunnelResult | null {
-  if (!isRecord(raw) || typeof raw["ok"] !== "boolean") {
-    return null;
-  }
-  if (raw["ok"] === true) {
-    return {
-      ok: true,
-      status: raw["status"] as LocalWorkerStatus,
-    };
-  }
-  return {
-    ok: false,
-    status: raw["status"] as LocalWorkerStatus,
-    error: typeof raw["error"] === "string" ? raw["error"] : "Local tunnel connect failed",
-    fatal: typeof raw["fatal"] === "boolean" ? raw["fatal"] : undefined,
-  };
 }
 
 export function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[]): boolean {

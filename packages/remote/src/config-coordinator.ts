@@ -3,11 +3,10 @@ import {
   CMD_LOCAL_DISCONNECT_TUNNEL,
   CONFIG_SECTION,
 } from "@antigravity-tether/shared";
-import type {
-  RemoteExtToDaemonMessage,
-  RemoteRuntimeConfig,
-} from "@antigravity-tether/shared";
+import type { RemoteRuntimeConfig } from "@antigravity-tether/shared";
+import type { DaemonUdsClient } from "./daemon-client.ts";
 import { ensureRemoteDaemon } from "./early-bind.ts";
+import type { MachineSettingsManager } from "./machine-settings.ts";
 import {
   buildEnsureDaemonOptions,
   DaemonPortMismatchError,
@@ -17,46 +16,45 @@ import {
   readRuntimeConfig,
   SettingsRollbackError,
 } from "./remote-config.ts";
-import type { WelcomeMessage, WrittenSettingSnapshot } from "./remote-config.ts";
+import type { WrittenSettingSnapshot } from "./remote-config.ts";
+
+export type ConfigCoordinatorMachineSettings = Pick<
+  MachineSettingsManager,
+  | "hasManagedMachineSettings"
+  | "resetConverged"
+  | "convergeMachineSettings"
+  | "rollbackWrittenRemoteSettings"
+>;
+
+export type ConfigCoordinatorDaemonClient = Pick<
+  DaemonUdsClient,
+  | "isConnected"
+  | "sendNotification"
+  | "requestDaemonShutdown"
+  | "detachUdsSocket"
+  | "stopTimers"
+  | "setSocketPath"
+  | "connectToDaemon"
+  | "scheduleDaemonReconnect"
+>;
 
 export interface ConfigCoordinatorDeps {
   locale: "en" | "zh";
   windowId: string;
   logger: vscode.LogOutputChannel;
+  machineSettings: ConfigCoordinatorMachineSettings;
+  daemonClient: ConfigCoordinatorDaemonClient;
   isStaleGeneration: (gen: number) => boolean;
   hasEstablishedDaemonSession: () => boolean;
   getActiveDaemonPorts: () => { proxyPort: number | null; tunnelPort: number | null };
   getRuntimeConfig: () => RemoteRuntimeConfig;
   setRuntimeConfig: (config: RemoteRuntimeConfig) => void;
-  hasManagedMachineSettings: () => boolean;
-  resetMachineSettingsConverged: () => void;
-  convergeMachineSettings: (options?: {
-    force?: boolean;
-    isolateErrors?: boolean;
-  }) => Promise<void>;
-  rollbackWrittenRemoteSettings: (
-    written: readonly WrittenSettingSnapshot[],
-  ) => Promise<{ failedKeys: string[] }>;
-  isDaemonConnected: () => boolean;
-  sendDaemonNotification: (msg: RemoteExtToDaemonMessage) => void;
-  requestDaemonShutdown: (
-    reason: string,
-    options?: { onlyIfSoleWindow?: boolean },
-  ) => Promise<"accepted" | "rejected" | "uncertain">;
-  detachUdsSocket: (destroy: boolean) => void;
-  stopTimers: () => void;
-  setSocketPath: (path: string) => void;
-  connectToDaemon: (
-    socketPath: string,
-    expectedPorts: { proxyPort: number; tunnelPort: number },
-  ) => Promise<WelcomeMessage>;
   attachToDaemon: (gen: number) => Promise<unknown>;
   handleAttachFailure: (
     err: unknown,
     logPrefix: string,
     options?: { warnOnConflict?: boolean; showGenericErrorToast?: boolean },
   ) => void;
-  scheduleDaemonReconnect: () => void;
   syncPanelAndLocalState: () => void;
 }
 
@@ -76,8 +74,8 @@ export class ConfigCoordinator {
 
     // H1: Without an established daemon session, only run Machine cleanup if disabling autoConfigureHttpProxy
     if (!this.deps.hasEstablishedDaemonSession()) {
-      if (!nextConfig.autoConfigureHttpProxy && this.deps.hasManagedMachineSettings()) {
-        await this.deps.convergeMachineSettings({ force: true });
+      if (!nextConfig.autoConfigureHttpProxy && this.deps.machineSettings.hasManagedMachineSettings()) {
+        await this.deps.machineSettings.convergeMachineSettings({ force: true });
       }
       if (!this.deps.isStaleGeneration(gen)) {
         this.deps.syncPanelAndLocalState();
@@ -85,8 +83,8 @@ export class ConfigCoordinator {
       return;
     }
 
-    if (!this.deps.isStaleGeneration(gen) && this.deps.isDaemonConnected()) {
-      this.deps.sendDaemonNotification({
+    if (!this.deps.isStaleGeneration(gen) && this.deps.daemonClient.isConnected()) {
+      this.deps.daemonClient.sendNotification({
         type: "UPDATE_CONFIG",
         config: nextConfig,
       });
@@ -97,7 +95,7 @@ export class ConfigCoordinator {
       nextConfig.tunnelPort !== prevConfig.tunnelPort ||
       nextConfig.autoConfigureHttpProxy !== prevConfig.autoConfigureHttpProxy;
 
-    await this.deps.convergeMachineSettings({
+    await this.deps.machineSettings.convergeMachineSettings({
       force: machineSettingChanged,
     });
 
@@ -128,11 +126,13 @@ export class ConfigCoordinator {
 
     // H2 & M1: Request atomic sole-window shutdown BEFORE touching network/tunnel/runtimeConfig.
     // On "rejected" or "uncertain", keep existing UDS, Leader & MuxStreams 100% uninterrupted!
-    const stopOutcome = await this.deps.requestDaemonShutdown("port-reconfigure", {
+    const stopOutcome = await this.deps.daemonClient.requestDaemonShutdown("port-reconfigure", {
       onlyIfSoleWindow: true,
     });
     if (stopOutcome !== "accepted") {
-      const { failedKeys } = await this.deps.rollbackWrittenRemoteSettings(writtenSnapshots);
+      const { failedKeys } = await this.deps.machineSettings.rollbackWrittenRemoteSettings(
+        writtenSnapshots,
+      );
       await this.reconcileSurvivingNonPortSettings(gen, failedKeys);
       this.deps.syncPanelAndLocalState();
       const rollbackSuffix =
@@ -187,25 +187,28 @@ export class ConfigCoordinator {
         return;
       }
 
-      this.deps.setSocketPath(bootRes.socketPath);
-      await this.deps.connectToDaemon(bootRes.socketPath, {
+      this.deps.daemonClient.setSocketPath(bootRes.socketPath);
+      await this.deps.daemonClient.connectToDaemon(bootRes.socketPath, {
         proxyPort: nextConfig.remoteProxyPort,
         tunnelPort: nextConfig.tunnelPort,
       });
 
       if (this.deps.isStaleGeneration(gen)) {
-        const cancelOutcome = await this.deps.requestDaemonShutdown("port-reconfigure-cancelled", {
-          onlyIfSoleWindow: true,
-        });
+        const cancelOutcome = await this.deps.daemonClient.requestDaemonShutdown(
+          "port-reconfigure-cancelled",
+          {
+            onlyIfSoleWindow: true,
+          },
+        );
         if (cancelOutcome !== "accepted") {
-          this.deps.detachUdsSocket(true);
+          this.deps.daemonClient.detachUdsSocket(true);
         }
         return;
       }
 
       machineSettingsTouched =
-        nextConfig.autoConfigureHttpProxy || this.deps.hasManagedMachineSettings();
-      await this.deps.convergeMachineSettings({
+        nextConfig.autoConfigureHttpProxy || this.deps.machineSettings.hasManagedMachineSettings();
+      await this.deps.machineSettings.convergeMachineSettings({
         force: true,
       });
 
@@ -220,15 +223,18 @@ export class ConfigCoordinator {
         `Failed to switch daemon to ${nextConfig.remoteProxyPort}/${nextConfig.tunnelPort}: ${msg}; rolling back to ${prevProxyPort}/${prevTunnelPort}`,
       );
 
-      if (this.deps.isDaemonConnected()) {
-        const rbOutcome = await this.deps.requestDaemonShutdown("port-reconfigure-rollback", {
-          onlyIfSoleWindow: true,
-        });
+      if (this.deps.daemonClient.isConnected()) {
+        const rbOutcome = await this.deps.daemonClient.requestDaemonShutdown(
+          "port-reconfigure-rollback",
+          {
+            onlyIfSoleWindow: true,
+          },
+        );
         if (rbOutcome !== "accepted") {
-          this.deps.detachUdsSocket(true);
+          this.deps.daemonClient.detachUdsSocket(true);
         }
       } else {
-        this.deps.detachUdsSocket(true);
+        this.deps.daemonClient.detachUdsSocket(true);
       }
 
       this.deps.setRuntimeConfig(restoredConfig);
@@ -238,15 +244,15 @@ export class ConfigCoordinator {
         try {
           const recovered = await ensureRemoteDaemon(buildEnsureDaemonOptions(restoredConfig));
           if (!this.deps.isStaleGeneration(gen)) {
-            this.deps.setSocketPath(recovered.socketPath);
+            this.deps.daemonClient.setSocketPath(recovered.socketPath);
             try {
-              await this.deps.connectToDaemon(recovered.socketPath, {
+              await this.deps.daemonClient.connectToDaemon(recovered.socketPath, {
                 proxyPort: prevProxyPort,
                 tunnelPort: prevTunnelPort,
               });
             } catch (recoverConnectErr) {
               if (recoverConnectErr instanceof DaemonPortMismatchError) {
-                this.deps.detachUdsSocket(true);
+                this.deps.daemonClient.detachUdsSocket(true);
               }
               throw recoverConnectErr;
             }
@@ -256,18 +262,20 @@ export class ConfigCoordinator {
             `Failed to recover previous daemon: ${recoverErr instanceof Error ? recoverErr.message : String(recoverErr)}`,
           );
           if (!this.deps.isStaleGeneration(gen)) {
-            this.deps.scheduleDaemonReconnect();
+            this.deps.daemonClient.scheduleDaemonReconnect();
           }
         }
       }
 
       // (3) M2 & M3: Roll back recorded written snapshots with scope-exact globalValue guard
-      const { failedKeys } = await this.deps.rollbackWrittenRemoteSettings(writtenSnapshots);
+      const { failedKeys } = await this.deps.machineSettings.rollbackWrittenRemoteSettings(
+        writtenSnapshots,
+      );
 
       // (4) Independently restore / re-converge Machine settings if touched during failed switch,
       //     then apply any surviving non-port edits (M2) shared by both Panel & IDE Settings!
       if (machineSettingsTouched && !this.deps.isStaleGeneration(gen)) {
-        await this.deps.convergeMachineSettings({
+        await this.deps.machineSettings.convergeMachineSettings({
           force: true,
           isolateErrors: true,
         });
@@ -357,9 +365,9 @@ export class ConfigCoordinator {
 
     try {
       if (isDirectAttach) {
-        this.deps.stopTimers();
+        this.deps.daemonClient.stopTimers();
         if (machineConfigChanged) {
-          this.deps.resetMachineSettingsConverged();
+          this.deps.machineSettings.resetConverged();
         }
         this.deps.setRuntimeConfig(nextConfig);
         await this.deps.attachToDaemon(gen);

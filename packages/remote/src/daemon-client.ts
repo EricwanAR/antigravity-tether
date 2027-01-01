@@ -17,11 +17,36 @@ import {
   DaemonPortMismatchError,
   delay,
   isRecord,
-  waitSocketClose,
 } from "./remote-config.ts";
-import type { PendingIpcRequest, WelcomeMessage } from "./remote-config.ts";
 
 const UDS_WELCOME_TIMEOUT_MS = 5_000;
+
+export type WelcomeMessage = Extract<DaemonToRemoteExtMessage, { type: "WELCOME" }>;
+
+interface PendingIpcRequest {
+  resolve: (msg: DaemonToRemoteExtMessage) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function waitSocketClose(sock: net.Socket, timeoutMs = 500): Promise<void> {
+  if (sock.destroyed) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    timer.unref?.();
+    sock.once("close", done);
+  });
+}
 
 export interface DaemonUdsClientDeps {
   windowId: string;

@@ -9,17 +9,75 @@ import {
 } from "@antigravity-tether/shared";
 import type {
   ConnectTunnelPayload,
+  ConnectTunnelResult,
   DaemonRole,
   DaemonToRemoteExtMessage,
   LocalProbeResult,
   LocalProxyConfig,
   LocalWorkerStatus,
 } from "@antigravity-tether/shared";
-import {
-  delay,
-  parseConnectTunnelResult,
-  unwrapLocalStatusResponse,
-} from "./remote-config.ts";
+import { delay, isRecord } from "./remote-config.ts";
+
+interface LocalGetStatusEnvelope {
+  ok?: boolean;
+  status?: LocalWorkerStatus;
+  lastProbe?: LocalProbeResult | null;
+  probe?: LocalProbeResult | null;
+  error?: string;
+}
+
+export function unwrapLocalStatusResponse(raw: unknown): {
+  ok: boolean;
+  status: LocalWorkerStatus | null;
+  lastProbe: LocalProbeResult | null;
+  error?: string;
+} {
+  if (!isRecord(raw)) {
+    return { ok: false, status: null, lastProbe: null };
+  }
+  const envelope = raw as LocalGetStatusEnvelope;
+  const rawProbe = envelope.lastProbe ?? envelope.probe;
+  const probe =
+    isRecord(rawProbe) && typeof rawProbe["ok"] === "boolean"
+      ? (rawProbe as unknown as LocalProbeResult)
+      : null;
+
+  if (isRecord(envelope.status) && typeof envelope.status["state"] === "string") {
+    return {
+      ok: envelope.ok !== false,
+      status: envelope.status,
+      lastProbe: probe,
+      error: typeof envelope.error === "string" ? envelope.error : undefined,
+    };
+  }
+  if (typeof raw["state"] === "string" && isRecord(raw["localProxy"])) {
+    return { ok: true, status: raw as unknown as LocalWorkerStatus, lastProbe: null };
+  }
+  return {
+    ok: envelope.ok === true,
+    status: null,
+    lastProbe: probe,
+    error: typeof envelope.error === "string" ? envelope.error : undefined,
+  };
+}
+
+function parseConnectTunnelResult(raw: unknown): ConnectTunnelResult | null {
+  if (!isRecord(raw) || typeof raw["ok"] !== "boolean") {
+    return null;
+  }
+  if (raw["ok"] === true) {
+    return {
+      ok: true,
+      status: raw["status"] as LocalWorkerStatus,
+    };
+  }
+  return {
+    ok: false,
+    status: raw["status"] as LocalWorkerStatus,
+    error: typeof raw["error"] === "string" ? raw["error"] : "Local tunnel connect failed",
+    fatal: typeof raw["fatal"] === "boolean" ? raw["fatal"] : undefined,
+  };
+}
 
 export interface TunnelConnectorDeps {
   locale: "en" | "zh";

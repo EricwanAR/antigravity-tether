@@ -24,8 +24,8 @@ import { detectRunningAgyPids } from "./worker/proc-classifier.ts";
 import {
   getProxyConflictReason,
   isUseLocalProxyConfigEnabled,
-  unwrapLocalStatusResponse,
 } from "./remote-config.ts";
+import { unwrapLocalStatusResponse } from "./tunnel-connector.ts";
 
 export function checkAntigravityIdeVersion(
   logger: vscode.LogOutputChannel,

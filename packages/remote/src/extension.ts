@@ -48,6 +48,7 @@ import { ensureRemoteDaemon } from "./early-bind.ts";
 import type { EnsureRemoteDaemonResult } from "./early-bind.ts";
 import { MachineSettingsManager } from "./machine-settings.ts";
 import type {
+  createTetherPanel,
   PanelStatePayload,
   RemoteSettingsUpdate,
   TetherPanelController,
@@ -61,8 +62,11 @@ import {
   readRuntimeConfig,
   resolveExtensionVersionFromContext,
 } from "./remote-config.ts";
-import type { PanelModuleExports } from "./remote-config.ts";
 import { TunnelConnector } from "./tunnel-connector.ts";
+
+interface PanelModuleExports {
+  createTetherPanel: typeof createTetherPanel;
+}
 
 function loadPanelModule(): PanelModuleExports {
   // Kept external in esbuild (`--external:./panel.js`) so extension.ts stays ultra-minimal at startup
@@ -209,6 +213,8 @@ class RemoteExtensionController implements vscode.Disposable {
       locale: this.locale,
       windowId: this.windowId,
       logger: this.logger,
+      machineSettings: this.machineSettings,
+      daemonClient: this.daemonClient,
       isStaleGeneration: (gen) => this.isStaleGeneration(gen),
       hasEstablishedDaemonSession: () => this.hasEstablishedDaemonSession(),
       getActiveDaemonPorts: () => ({
@@ -219,24 +225,9 @@ class RemoteExtensionController implements vscode.Disposable {
       setRuntimeConfig: (config) => {
         this.runtimeConfig = config;
       },
-      hasManagedMachineSettings: () => this.machineSettings.hasManagedMachineSettings(),
-      resetMachineSettingsConverged: () => this.machineSettings.resetConverged(),
-      convergeMachineSettings: (options) => this.machineSettings.convergeMachineSettings(options),
-      rollbackWrittenRemoteSettings: (written) =>
-        this.machineSettings.rollbackWrittenRemoteSettings(written),
-      isDaemonConnected: () => this.daemonClient.isConnected(),
-      sendDaemonNotification: (msg) => this.daemonClient.sendNotification(msg),
-      requestDaemonShutdown: (reason, options) =>
-        this.daemonClient.requestDaemonShutdown(reason, options),
-      detachUdsSocket: (destroy) => this.daemonClient.detachUdsSocket(destroy),
-      stopTimers: () => this.daemonClient.stopTimers(),
-      setSocketPath: (path) => this.daemonClient.setSocketPath(path),
-      connectToDaemon: (socketPath, expectedPorts) =>
-        this.daemonClient.connectToDaemon(socketPath, expectedPorts),
       attachToDaemon: (gen) => this.attachToDaemon(gen),
       handleAttachFailure: (err, logPrefix, options) =>
         this.handleAttachFailure(err, logPrefix, options),
-      scheduleDaemonReconnect: () => this.daemonClient.scheduleDaemonReconnect(),
       syncPanelAndLocalState: () => this.syncPanelAndLocalState(),
     });
   }

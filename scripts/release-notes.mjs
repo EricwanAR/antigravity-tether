@@ -132,8 +132,6 @@ export function buildFallbackNotes(tag, prevTag, cwd = ROOT_DIR) {
     feat: { title: "Features", items: [] },
     fix: { title: "Bug Fixes", items: [] },
     improve: { title: "Improvements", items: [] },
-    docs: { title: "Documentation", items: [] },
-    other: { title: "Maintenance", items: [] },
   };
 
   const lines = raw
@@ -149,30 +147,22 @@ export function buildFallbackNotes(tag, prevTag, cwd = ROOT_DIR) {
     const sha = line.slice(0, tabIdx);
     const subject = line.slice(tabIdx + 1).trim();
 
-    if (/^chore\(release\):/i.test(subject)) {
+    const match = subject.match(/^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i);
+    if (!match) {
       continue;
     }
 
-    const match = subject.match(/^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i);
-    if (match) {
-      const type = match[1].toLowerCase();
-      const scope = match[2];
-      const summary = match[4];
-      const formatted = scope ? `- **${scope}**: ${summary} (\`${sha}\`)` : `- ${summary} (\`${sha}\`)`;
+    const type = match[1].toLowerCase();
+    const scope = match[2];
+    const summary = match[4];
+    const formatted = scope ? `- **${scope}**: ${summary} (\`${sha}\`)` : `- ${summary} (\`${sha}\`)`;
 
-      if (type === "feat") {
-        groups.feat.items.push(formatted);
-      } else if (type === "fix") {
-        groups.fix.items.push(formatted);
-      } else if (type === "perf" || type === "refactor") {
-        groups.improve.items.push(formatted);
-      } else if (type === "docs") {
-        groups.docs.items.push(formatted);
-      } else {
-        groups.other.items.push(formatted);
-      }
-    } else {
-      groups.other.items.push(`- ${subject} (\`${sha}\`)`);
+    if (type === "feat") {
+      groups.feat.items.push(formatted);
+    } else if (type === "fix") {
+      groups.fix.items.push(formatted);
+    } else if (type === "perf" || type === "refactor") {
+      groups.improve.items.push(formatted);
     }
   }
 

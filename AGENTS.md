@@ -46,7 +46,7 @@ This document captures the frozen architectural constraints, module boundaries, 
   - `src/early-bind.ts` — 0-await early bind and `SCM_RIGHTS` FD handover
   - `src/panel.ts` — Control Panel webview
   - `src/worker/{remote-proxy-worker,http-proxy,proc-classifier,logger}.ts` — detached daemon, `node:http` proxy bridge, `/proc` classifier (with symlink `realpath` + `cmdline` fallback), and `0600` rotating async logger
-- `scripts/`: `build.mjs` (`esbuild` CJS bundler + `__ANTIGRAVITY_TETHER_VERSION__` define), `package-vsix.mjs` (dual VSIX build + L4 ZIP/byte-exact/icon/notices verifier), `third-party-notices.mjs`.
+- `scripts/`: `build.mjs` (`esbuild` CJS bundler + `__ANTIGRAVITY_TETHER_VERSION__` define), `package-vsix.mjs` (dual VSIX build + L4 ZIP/byte-exact/icon/notices verifier), `third-party-notices.mjs`, `release-notes.mjs` (tag/version guard + `CHANGELOG.md` release notes extractor).
 - `tests/`: `node:test` suites + shared typed mock harness `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, by-value `structuredClone` state, manifest defaults).
 
 ---
@@ -67,6 +67,7 @@ This document captures the frozen architectural constraints, module boundaries, 
   - Block/fix immediately: repeatable crashes on normal network faults, security boundary regressions, multi-window disruption, or permanent user config corruption.
   - Accept or defer: multi-fault simultaneous races inside millisecond `await` gaps whose remediation adds more state complexity than real-world risk.
 - **Release versioning reminder**: When shipping changes to `remote-proxy-worker.js` intended to replace an already-installed running daemon, always bump the semver across all four `package.json` files (`root`, `shared`, `local`, `remote`) so running daemons step aside cleanly on newer `HELLO`.
+- **Changelog & Release Notes hygiene**: `CHANGELOG.md` and GitHub Release notes MUST only list user-facing code/feature changes, behavioral improvements, and bug fixes. Never include non-code or internal maintenance items (such as documentation/README edits, CI/workflow updates, test-only changes, or repo chores).
 
 ---
 

@@ -16,9 +16,6 @@ All notable changes to **Antigravity Tether** are documented in this file.
   - Added diagnostic warning when `http.proxySupport` is set to `"off"`.
 - **Direct OS Network Outbound Mode (`direct`)**:
   - Added `direct` option to `antigravityTether.localProxyType` (alongside `http` and `socks5`) so users on local TUN proxies, VPNs, or direct-access networks can bridge traffic through the local OS network stack without configuring a local proxy port.
-- **Documentation & CI**:
-  - Updated Chinese and English READMEs and localization strings for VS Code `google.google-antigravity` and Direct OS outbound mode.
-  - Automated GitHub Release notes extraction from `CHANGELOG.md` (with Conventional Commit fallback) and tag-to-package version verification in CI.
 
 ### 中文摘要
 
@@ -29,13 +26,10 @@ All notable changes to **Antigravity Tether** are documented in this file.
   - 启动远程守护进程时清理继承的代理环境变量，避免形成代理回环；在诊断中新增 `http.proxySupport: "off"` 告警提示。
 - **新增本机直连 / TUN 网络模式（`direct`）**：
   - `antigravityTether.localProxyType` 新增 `direct` 选项，支持直接复用本机系统网络栈（适配 TUN 模式代理、VPN 或直连网络环境），无需填写本地代理端口。
-- **文档与发布流水线**：
-  - 更新中英文 README 及扩展文案，完善 VS Code 与直连模式说明。
-  - CI 自动校验 tag 与 4 个 `package.json` 版本号一致，并从 `CHANGELOG.md` 自动提取更新日志生成 GitHub Release（未匹配时回退至 commit 分类汇总）。
 
 ## [0.3.0] - 2026-12-27
 
 - Hardened multi-window failover to release stale IDE tunnel port forwards cleanly on takeover.
 - Refined Machine-level `http.proxy` / `http.noProxy` ownership, rollback, and conflict recovery.
-- Consolidated remote extension test harnesses, added extension icons/banner, and rewrote bilingual README documentation.
+- Added extension icons and marketplace gallery styling.
 - Dropped pre-release legacy UDS and V1/v0.2.0 config migration paths.

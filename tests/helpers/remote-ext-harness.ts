@@ -3,7 +3,12 @@ import Module from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { LocalProxyConfig, LocalWorkerStatus } from "../../packages/shared/src/index.ts";
+import {
+  NdjsonFramer,
+  type DaemonToRemoteExtMessage,
+  type LocalProxyConfig,
+  type LocalWorkerStatus,
+} from "../../packages/shared/src/index.ts";
 
 function cloneValue<T>(value: T): T {
   return value === undefined ? value : structuredClone(value);
@@ -206,6 +211,55 @@ export function isPortOpen(port: number): Promise<boolean> {
       res(true);
     });
     s.once("error", () => res(false));
+  });
+}
+
+export interface UdsClient {
+  socket: net.Socket;
+  waitFor: (
+    pred: (m: DaemonToRemoteExtMessage) => boolean,
+    ms?: number,
+  ) => Promise<DaemonToRemoteExtMessage>;
+}
+
+export function connectUds(socketPath: string): Promise<UdsClient> {
+  return new Promise((resolveConn, rejectConn) => {
+    const socket = net.createConnection(socketPath);
+    const messages: DaemonToRemoteExtMessage[] = [];
+    const waiters: Array<{
+      pred: (m: DaemonToRemoteExtMessage) => boolean;
+      resolve: (m: DaemonToRemoteExtMessage) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }> = [];
+    const framer = new NdjsonFramer({
+      onMessage: (raw) => {
+        const msg = raw as DaemonToRemoteExtMessage;
+        messages.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i -= 1) {
+          const w = waiters[i]!;
+          if (w.pred(msg)) {
+            waiters.splice(i, 1);
+            clearTimeout(w.timer);
+            w.resolve(msg);
+          }
+        }
+      },
+    });
+    socket.on("data", (c: Buffer) => framer.push(c));
+    socket.once("error", rejectConn);
+    socket.once("connect", () => {
+      resolveConn({
+        socket,
+        waitFor: (pred, ms = 5_000) => {
+          const existing = messages.find(pred);
+          if (existing) return Promise.resolve(existing);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => rej(new Error("UDS timeout")), ms);
+            waiters.push({ pred, resolve: res, timer });
+          });
+        },
+      });
+    });
   });
 }
 

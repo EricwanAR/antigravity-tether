@@ -53,6 +53,30 @@ export type WorkerToParentTakeoverMessage =
 
 export const DEFAULT_MAX_EARLY_SOCKETS = 128;
 
+const INHERITED_PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+] as const;
+
+function buildSanitizedWorkerEnv(workerEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of INHERITED_PROXY_ENV_KEYS) {
+    delete env[key];
+  }
+  return {
+    ...env,
+    ...(workerEnv ?? {}),
+    ANTIGRAVITY_TETHER_DAEMON: "1",
+    ANTIGRAVITY_TETHER_TAKEOVER: "1",
+  };
+}
+
 export interface EnsureRemoteDaemonOptions {
   remoteProxyPort?: number;
   tunnelPort?: number;
@@ -361,12 +385,7 @@ function startEarlyBindAndFork(
           detached: true,
           stdio: ["ignore", "ignore", "ignore", "ipc"],
           execArgv: options.execArgv ?? [],
-          env: {
-            ...process.env,
-            ...(options.workerEnv ?? {}),
-            ANTIGRAVITY_TETHER_DAEMON: "1",
-            ANTIGRAVITY_TETHER_TAKEOVER: "1",
-          },
+          env: buildSanitizedWorkerEnv(options.workerEnv),
         });
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));

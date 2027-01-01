@@ -16,6 +16,7 @@ import {
   CMD_RECONNECT,
   CMD_RELOAD_WINDOW,
   CMD_REMOTE_SHOW_MENU,
+  CMD_RESOLVE_PROXY_SCOPE_CONFLICT,
   CMD_RUN_DIAGNOSTICS,
   CMD_SHOW_LOCAL_LOGS,
   CMD_SHOW_REMOTE_LOGS,
@@ -51,6 +52,7 @@ import {
   type LocalProxyConfig,
   type LocalWorkerStatus,
   type LogLevel,
+  type ProxyConflictReason,
   type RemoteDiagnosticsResult,
   type RemoteExtToDaemonMessage,
   type RemoteRuntimeConfig,
@@ -387,6 +389,18 @@ function readRuntimeConfig(logger?: vscode.LogOutputChannel): RemoteRuntimeConfi
   };
 }
 
+function isUseLocalProxyConfigEnabled(): boolean {
+  return (
+    vscode.workspace.getConfiguration("http").get<boolean>("useLocalProxyConfiguration") === true
+  );
+}
+
+function getProxyConflictReason(cfg: RemoteRuntimeConfig): ProxyConflictReason | null {
+  return cfg.autoConfigureHttpProxy && isUseLocalProxyConfigEnabled()
+    ? "useLocalProxyConfiguration"
+    : null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -501,6 +515,8 @@ class RemoteExtensionController implements vscode.Disposable {
   private runningDiagnostics = false;
   private disabled = false;
   private disposed = false;
+  private conflictReason: ProxyConflictReason | null = null;
+  private conflictNotified = false;
   private missingLocalNotified = false;
   private staleTunnelNotified = false;
   private lastNotifiedLocalStateKey: string | null = null;
@@ -546,8 +562,14 @@ class RemoteExtensionController implements vscode.Disposable {
         this.openIdeSettings(typeof query === "string" ? query : undefined),
       ),
       vscode.commands.registerCommand(CMD_DISABLE_AND_CLEANUP, () => this.disableAndCleanup()),
+      vscode.commands.registerCommand(CMD_RESOLVE_PROXY_SCOPE_CONFLICT, () =>
+        this.resolveProxyScopeConflict(),
+      ),
       vscode.workspace.onDidChangeConfiguration((event) => {
-        if (event.affectsConfiguration(CONFIG_SECTION)) {
+        if (
+          event.affectsConfiguration(CONFIG_SECTION) ||
+          event.affectsConfiguration("http.useLocalProxyConfiguration")
+        ) {
           void this.handleConfigurationChanged();
         }
       }),
@@ -555,12 +577,21 @@ class RemoteExtensionController implements vscode.Disposable {
     );
   }
 
-  async initialize(daemonBootPromise: Promise<EnsureRemoteDaemonResult>): Promise<void> {
+  async initialize(daemonBootPromise: Promise<EnsureRemoteDaemonResult> | null): Promise<void> {
     this.checkAntigravityIdeVersion();
     const gen = this.lifecycleGeneration;
 
     await this.enqueueLifecycle(async () => {
       if (this.isStaleGeneration(gen)) {
+        return;
+      }
+      const conflict = getProxyConflictReason(this.runtimeConfig);
+      if (conflict !== null || daemonBootPromise === null) {
+        this.conflictReason = conflict;
+        this.syncPanelAndLocalState();
+        if (conflict !== null) {
+          this.notifyProxyScopeConflict();
+        }
         return;
       }
       try {
@@ -908,7 +939,12 @@ class RemoteExtensionController implements vscode.Disposable {
 
   private checkAntigravityIdeVersion(): void {
     const versionResult = detectAntigravityVersion(vscode.env.appRoot, MIN_ANTIGRAVITY_IDE_VERSION);
-    if (versionResult.raw !== null && versionResult.parsed !== null && !versionResult.meetsMinimum) {
+    if (
+      versionResult.isAntigravityIde &&
+      versionResult.raw !== null &&
+      versionResult.parsed !== null &&
+      !versionResult.meetsMinimum
+    ) {
       this.logger.warn(
         `Antigravity IDE version ${versionResult.raw} is below recommended ${versionResult.minRequired}`,
       );
@@ -919,6 +955,72 @@ class RemoteExtensionController implements vscode.Disposable {
         }),
       );
     }
+  }
+
+  private notifyProxyScopeConflict(force = false): void {
+    if ((!force && this.conflictNotified) || this.disposed || this.disabled) {
+      return;
+    }
+    this.conflictNotified = true;
+    const actionLabel = t(this.locale, "notify.action.disableLocalProxyConfig");
+    void vscode.window
+      .showWarningMessage(t(this.locale, "notify.proxyScopeConflict"), actionLabel)
+      .then((choice) => {
+        if (choice === actionLabel) {
+          void this.resolveProxyScopeConflict();
+        }
+      });
+  }
+
+  private async resolveProxyScopeConflict(): Promise<void> {
+    try {
+      await vscode.workspace
+        .getConfiguration("http")
+        .update("useLocalProxyConfiguration", false, vscode.ConfigurationTarget.Global);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to disable http.useLocalProxyConfiguration: ${msg}`);
+      void vscode.window.showErrorMessage(
+        this.locale === "zh"
+          ? `无法关闭 http.useLocalProxyConfiguration：${msg}`
+          : `Failed to disable http.useLocalProxyConfiguration: ${msg}`,
+      );
+      return;
+    }
+    if (this.conflictReason !== null && !isUseLocalProxyConfigEnabled()) {
+      void this.handleConfigurationChanged();
+    }
+  }
+
+  private async enterProxyScopeConflict(reason: ProxyConflictReason): Promise<void> {
+    this.conflictReason = reason;
+    this.lifecycleGeneration += 1;
+    this.machineSettingsConverged = false;
+    this.stopTimers();
+
+    try {
+      await vscode.commands.executeCommand(CMD_LOCAL_DISCONNECT_TUNNEL, {
+        remoteWindowId: this.windowId,
+        reason: "proxy-scope-conflict",
+      });
+    } catch {
+      // Ignore if local extension isn't available
+    }
+
+    if (this.udsSocket && !this.udsSocket.destroyed) {
+      const stopOutcome = await this.requestDaemonShutdown("proxy-scope-conflict", {
+        onlyIfSoleWindow: true,
+      });
+      if (stopOutcome !== "accepted") {
+        this.detachUdsSocket(true);
+      }
+    } else if (this.udsSocket) {
+      this.detachUdsSocket(true);
+    }
+
+    this.clearActiveDaemonSession();
+    this.syncPanelAndLocalState();
+    this.notifyProxyScopeConflict();
   }
 
   private checkColdStartRunningAgy(): void {
@@ -979,7 +1081,7 @@ class RemoteExtensionController implements vscode.Disposable {
   }
 
   private async configureMachineSettings(): Promise<void> {
-    if (!this.runtimeConfig.autoConfigureHttpProxy) {
+    if (!this.runtimeConfig.autoConfigureHttpProxy || isUseLocalProxyConfigEnabled()) {
       return;
     }
 
@@ -1184,41 +1286,64 @@ class RemoteExtensionController implements vscode.Disposable {
       return;
     }
 
+    const useLocalProxyCfg = isUseLocalProxyConfigEnabled();
+    let skippedHttpRestore = false;
+
     // 1. Finding #2: Match `currentProxy` against BOTH `lastWritten` and `pendingWritten` (ignoring undefined)
-    const currentProxy = httpCfg.inspect<string>("proxy")?.globalValue;
+    const proxyInspect = httpCfg.inspect<string>("proxy") as
+      | (ReturnType<typeof httpCfg.inspect<string>> & { globalRemoteValue?: unknown })
+      | undefined;
+    const currentProxy = proxyInspect?.globalValue;
     const proxyMatchesManaged =
       currentProxy !== undefined &&
       ((saved.proxy.lastWritten !== undefined && currentProxy === saved.proxy.lastWritten) ||
         (saved.proxy.pendingWritten !== undefined && currentProxy === saved.proxy.pendingWritten));
     if (proxyMatchesManaged) {
-      await httpCfg.update(
-        "proxy",
-        saved.proxy.existed ? saved.proxy.original : undefined,
-        vscode.ConfigurationTarget.Global,
-      );
-    }
-
-    // 2. M1: Reconcile any interrupted pending write using current disk value before removing owned entries
-    const currentNoProxy = httpCfg.inspect<string[] | string>("noProxy")?.globalValue;
-    reconcilePendingNoProxyWrite(saved, currentNoProxy);
-    if (saved.noProxy.addedEntries.length > 0 && currentNoProxy !== undefined) {
-      const addedLower = new Set(saved.noProxy.addedEntries.map((e) => e.toLowerCase()));
-      const remaining = mergeNoProxyEntries(currentNoProxy, []).merged.filter(
-        (e) => !addedLower.has(e.toLowerCase()),
-      );
-      const origEntries = mergeNoProxyEntries(saved.noProxy.original, []).merged;
-      if (stringArraysEqual(remaining, origEntries)) {
-        await httpCfg.update(
-          "noProxy",
-          saved.noProxy.existed ? saved.noProxy.original : undefined,
-          vscode.ConfigurationTarget.Global,
+      if (useLocalProxyCfg && proxyInspect?.globalRemoteValue === undefined) {
+        skippedHttpRestore = true;
+        this.logger.warn(
+          "Skipping http.proxy restore while http.useLocalProxyConfiguration is true (globalRemoteValue is undefined; keeping backup to avoid overwriting local settings)",
         );
       } else {
         await httpCfg.update(
-          "noProxy",
-          remaining.length > 0 ? remaining : undefined,
+          "proxy",
+          saved.proxy.existed ? saved.proxy.original : undefined,
           vscode.ConfigurationTarget.Global,
         );
+      }
+    }
+
+    // 2. M1: Reconcile any interrupted pending write using current disk value before removing owned entries
+    const noProxyInspect = httpCfg.inspect<string[] | string>("noProxy") as
+      | (ReturnType<typeof httpCfg.inspect<string[] | string>> & { globalRemoteValue?: unknown })
+      | undefined;
+    const currentNoProxy = noProxyInspect?.globalValue;
+    reconcilePendingNoProxyWrite(saved, currentNoProxy);
+    if (saved.noProxy.addedEntries.length > 0 && currentNoProxy !== undefined) {
+      if (useLocalProxyCfg && noProxyInspect?.globalRemoteValue === undefined) {
+        skippedHttpRestore = true;
+        this.logger.warn(
+          "Skipping http.noProxy restore while http.useLocalProxyConfiguration is true (globalRemoteValue is undefined; keeping backup to avoid overwriting local settings)",
+        );
+      } else {
+        const addedLower = new Set(saved.noProxy.addedEntries.map((e) => e.toLowerCase()));
+        const remaining = mergeNoProxyEntries(currentNoProxy, []).merged.filter(
+          (e) => !addedLower.has(e.toLowerCase()),
+        );
+        const origEntries = mergeNoProxyEntries(saved.noProxy.original, []).merged;
+        if (stringArraysEqual(remaining, origEntries)) {
+          await httpCfg.update(
+            "noProxy",
+            saved.noProxy.existed ? saved.noProxy.original : undefined,
+            vscode.ConfigurationTarget.Global,
+          );
+        } else {
+          await httpCfg.update(
+            "noProxy",
+            remaining.length > 0 ? remaining : undefined,
+            vscode.ConfigurationTarget.Global,
+          );
+        }
       }
     }
 
@@ -1245,6 +1370,13 @@ class RemoteExtensionController implements vscode.Disposable {
           vscode.ConfigurationTarget.Global,
         );
       }
+    }
+
+    if (skippedHttpRestore) {
+      this.logger.warn(
+        "Retained saved Machine proxy backup because http.useLocalProxyConfiguration is enabled",
+      );
+      return;
     }
 
     await this.context.globalState.update(STATE_KEY_SAVED_MACHINE_SETTINGS_V2, undefined);
@@ -1401,7 +1533,7 @@ class RemoteExtensionController implements vscode.Disposable {
           this.syncPanelAndLocalState();
           return;
         }
-        if (!this.disposed && !this.disabled) {
+        if (!this.disposed && !this.disabled && this.conflictReason === null) {
           this.logger.warn("Daemon Unix socket closed; scheduling reconnect");
           if (this.remoteStatus) {
             this.remoteStatus = {
@@ -1434,7 +1566,12 @@ class RemoteExtensionController implements vscode.Disposable {
   }
 
   private scheduleDaemonReconnect(): void {
-    if (this.disposed || this.disabled || this.reconnectTimer !== null) {
+    if (
+      this.disposed ||
+      this.disabled ||
+      this.conflictReason !== null ||
+      this.reconnectTimer !== null
+    ) {
       return;
     }
     const gen = this.lifecycleGeneration;
@@ -1570,7 +1707,12 @@ class RemoteExtensionController implements vscode.Disposable {
           this.syncPanelAndLocalState();
           return;
         }
-        if (!this.disabled && msg.reason !== "port-reconfigure") {
+        if (
+          !this.disabled &&
+          this.conflictReason === null &&
+          msg.reason !== "port-reconfigure" &&
+          msg.reason !== "proxy-scope-conflict"
+        ) {
           this.scheduleDaemonReconnect();
         }
         break;
@@ -1883,10 +2025,14 @@ class RemoteExtensionController implements vscode.Disposable {
     const payload: RemoteStateNotification = {
       windowId: this.windowId,
       role: this.role,
-      tunnelState: this.disabled
-        ? "disconnected"
-        : (this.remoteStatus?.tunnelState ?? "connecting"),
-      tunnelRttMs: this.disabled ? null : (this.remoteStatus?.tunnelRttMs ?? null),
+      tunnelState:
+        this.disabled || this.conflictReason !== null
+          ? "disconnected"
+          : (this.remoteStatus?.tunnelState ?? "connecting"),
+      tunnelRttMs:
+        this.disabled || this.conflictReason !== null
+          ? null
+          : (this.remoteStatus?.tunnelRttMs ?? null),
       proxyAgentTerminal: this.runtimeConfig.proxyAgentTerminal,
       classifierMode: this.remoteStatus?.classifierMode,
       routingMode: this.remoteStatus?.routingMode ?? this.runtimeConfig.routingMode,
@@ -1894,6 +2040,7 @@ class RemoteExtensionController implements vscode.Disposable {
       remoteProxyPort: this.remoteStatus?.proxyPort ?? this.runtimeConfig.remoteProxyPort,
       tunnelPort: this.remoteStatus?.tunnelPort ?? this.runtimeConfig.tunnelPort,
       disabled: this.disabled,
+      conflictReason: this.conflictReason,
     };
 
     const stateKey = JSON.stringify(payload);
@@ -2397,14 +2544,55 @@ class RemoteExtensionController implements vscode.Disposable {
         proxyDomains: [...this.runtimeConfig.proxyDomains],
       };
       const nextConfig = readRuntimeConfig(this.logger);
+      const nextConflict = getProxyConflictReason(nextConfig);
 
       this.logger.info(
-        `Configuration changed (routingMode=${nextConfig.routingMode}, proxyAgentTerminal=${nextConfig.proxyAgentTerminal}, logLevel=${nextConfig.logLevel}, autoConfigureHttpProxy=${nextConfig.autoConfigureHttpProxy}, ports=${nextConfig.remoteProxyPort}/${nextConfig.tunnelPort})`,
+        `Configuration changed (routingMode=${nextConfig.routingMode}, proxyAgentTerminal=${nextConfig.proxyAgentTerminal}, logLevel=${nextConfig.logLevel}, autoConfigureHttpProxy=${nextConfig.autoConfigureHttpProxy}, ports=${nextConfig.remoteProxyPort}/${nextConfig.tunnelPort}, conflict=${nextConflict ?? "none"})`,
       );
 
       if (this.disabled) {
         this.runtimeConfig = nextConfig;
+        this.conflictReason = nextConflict;
         this.syncPanelAndLocalState();
+        return;
+      }
+
+      if (nextConflict !== null) {
+        const wasActive =
+          this.conflictReason === null ||
+          this.hasEstablishedDaemonSession() ||
+          this.udsSocket !== null;
+        this.runtimeConfig = nextConfig;
+        if (wasActive) {
+          await this.enterProxyScopeConflict(nextConflict);
+        } else {
+          this.conflictReason = nextConflict;
+          this.syncPanelAndLocalState();
+          this.notifyProxyScopeConflict();
+        }
+        return;
+      }
+
+      if (nextConflict === null && this.conflictReason !== null) {
+        this.conflictReason = null;
+        this.conflictNotified = false;
+        this.machineSettingsConverged = false;
+        this.runtimeConfig = nextConfig;
+        this.syncPanelAndLocalState();
+        try {
+          const bootResult = await this.attachToDaemon(gen);
+          if (bootResult?.coldStart && !this.isStaleGeneration(gen)) {
+            this.checkColdStartRunningAgy();
+          }
+        } catch (err) {
+          if (!this.isStaleGeneration(gen)) {
+            this.handleAttachFailure(
+              err,
+              "Failed to start remote daemon after resolving proxy scope conflict",
+              { warnOnConflict: true },
+            );
+          }
+        }
         return;
       }
 
@@ -2485,15 +2673,43 @@ class RemoteExtensionController implements vscode.Disposable {
       };
 
       const writtenSnapshots = await this.writeChangedRemoteSettings(settings);
+      const nextConflict = getProxyConflictReason(nextConfig);
 
       if (this.disabled) {
         this.runtimeConfig = nextConfig;
+        this.conflictReason = nextConflict;
         this.syncPanelAndLocalState();
         return { restarted: false, pendingEnable: true };
       }
 
       if (this.isStaleGeneration(gen)) {
         return { restarted: false };
+      }
+
+      if (nextConflict !== null) {
+        const wasActive =
+          this.conflictReason === null ||
+          this.hasEstablishedDaemonSession() ||
+          this.udsSocket !== null;
+        this.runtimeConfig = nextConfig;
+        if (wasActive) {
+          await this.enterProxyScopeConflict(nextConflict);
+        } else {
+          this.conflictReason = nextConflict;
+          this.syncPanelAndLocalState();
+          this.notifyProxyScopeConflict();
+        }
+        return { restarted: false };
+      }
+
+      if (nextConflict === null && this.conflictReason !== null) {
+        this.conflictReason = null;
+        this.conflictNotified = false;
+        this.machineSettingsConverged = false;
+        this.runtimeConfig = nextConfig;
+        await this.attachToDaemon(gen);
+        this.syncPanelAndLocalState();
+        return { restarted: true };
       }
 
       return this.applyRemoteConfigChange(nextConfig, prevConfig, gen, {
@@ -2520,6 +2736,19 @@ class RemoteExtensionController implements vscode.Disposable {
       // M3: Reload persisted config from disk when re-enabling after disabled state
       if (wasDisabled) {
         this.runtimeConfig = readRuntimeConfig(this.logger);
+      }
+
+      const conflict = getProxyConflictReason(this.runtimeConfig);
+      if (conflict !== null) {
+        this.conflictReason = conflict;
+        this.syncPanelAndLocalState();
+        this.notifyProxyScopeConflict(true);
+        return;
+      }
+
+      if (this.conflictReason !== null) {
+        this.conflictReason = null;
+        this.conflictNotified = false;
       }
 
       this.lastShutdownReason = null;
@@ -2649,8 +2878,12 @@ class RemoteExtensionController implements vscode.Disposable {
       }
     }
 
-    // Augment remote checks with VS Code http.proxy setting
-    const httpProxyVal = vscode.workspace.getConfiguration("http").get<string>("proxy") ?? null;
+    // Augment remote checks with VS Code http.proxy / scope / proxySupport settings
+    const httpCfg = vscode.workspace.getConfiguration("http");
+    const httpProxyVal = httpCfg.get<string>("proxy") ?? null;
+    const httpProxySupportVal = httpCfg.get<string>("proxySupport");
+    const useLocalProxyCfg = isUseLocalProxyConfigEnabled();
+    const activeConflict = getProxyConflictReason(this.runtimeConfig);
     const expectedProxy = `http://127.0.0.1:${this.runtimeConfig.remoteProxyPort}`;
     const envProxy =
       process.env["HTTP_PROXY"] ??
@@ -2659,22 +2892,72 @@ class RemoteExtensionController implements vscode.Disposable {
       process.env["https_proxy"] ??
       null;
 
-    const httpProxyCheck: DiagnosticCheckItem = {
-      id: "httpProxySetting",
-      label: t(this.locale, "diag.check.httpProxySetting"),
-      status: httpProxyVal === expectedProxy ? "pass" : "warn",
-      detail:
-        httpProxyVal === expectedProxy
-          ? `http.proxy = ${httpProxyVal}`
-          : `http.proxy is "${httpProxyVal ?? "(unset)"}" (expected ${expectedProxy})`,
-    };
+    const proxyScopeConflictCheck: DiagnosticCheckItem =
+      activeConflict !== null
+        ? {
+            id: "proxyScopeConflict",
+            label: t(this.locale, "diag.check.proxyScopeConflict"),
+            status: "fail",
+            detail:
+              "http.useLocalProxyConfiguration is true while autoConfigureHttpProxy is true; Antigravity Tether is paused safely to avoid overwriting local IDE settings.",
+          }
+        : useLocalProxyCfg
+          ? {
+              id: "proxyScopeConflict",
+              label: t(this.locale, "diag.check.proxyScopeConflict"),
+              status: "warn",
+              detail:
+                "http.useLocalProxyConfiguration is true (manual mode active because autoConfigureHttpProxy is false).",
+            }
+          : {
+              id: "proxyScopeConflict",
+              label: t(this.locale, "diag.check.proxyScopeConflict"),
+              status: "pass",
+              detail: "http.useLocalProxyConfiguration = false",
+            };
+
+    const httpProxySupportCheck: DiagnosticCheckItem | null =
+      typeof httpProxySupportVal === "string" && httpProxySupportVal.toLowerCase() === "off"
+        ? {
+            id: "httpProxySupport",
+            label: t(this.locale, "diag.check.httpProxySupport"),
+            status: "warn",
+            detail:
+              'http.proxySupport = "off" disables proxy propagation for VS Code / google.google-antigravity.',
+          }
+        : null;
+
+    const isPausedForConflict = this.conflictReason !== null;
+    const httpProxyCheck: DiagnosticCheckItem =
+      isPausedForConflict && !remoteDiagnostics
+        ? {
+            id: "httpProxySetting",
+            label: t(this.locale, "diag.check.httpProxySetting"),
+            status: "skip",
+            detail: "Not modified while paused due to http.useLocalProxyConfiguration conflict.",
+          }
+        : {
+            id: "httpProxySetting",
+            label: t(this.locale, "diag.check.httpProxySetting"),
+            status: httpProxyVal === expectedProxy ? "pass" : "warn",
+            detail:
+              httpProxyVal === expectedProxy
+                ? `http.proxy = ${httpProxyVal}`
+                : `http.proxy is "${httpProxyVal ?? "(unset)"}" (expected ${expectedProxy})`,
+          };
+
+    const extraChecks: DiagnosticCheckItem[] = [
+      proxyScopeConflictCheck,
+      httpProxyCheck,
+      ...(httpProxySupportCheck ? [httpProxySupportCheck] : []),
+    ];
 
     if (remoteDiagnostics) {
       remoteDiagnostics = {
         ...remoteDiagnostics,
         httpProxySetting: httpProxyVal,
         envProxyConfigured: Boolean(envProxy),
-        checks: [...remoteDiagnostics.checks, httpProxyCheck],
+        checks: [...remoteDiagnostics.checks, ...extraChecks],
       };
     } else {
       remoteDiagnostics = {
@@ -2690,13 +2973,20 @@ class RemoteExtensionController implements vscode.Disposable {
         envProxyConfigured: Boolean(envProxy),
         httpProxySetting: httpProxyVal,
         checks: [
-          {
-            id: "remoteDaemon",
-            label: t(this.locale, "diag.check.remoteDaemon"),
-            status: "fail",
-            detail: `Daemon UDS unreachable (${this.socketPath ?? "not initialized"})`,
-          },
-          httpProxyCheck,
+          isPausedForConflict
+            ? {
+                id: "remoteDaemon",
+                label: t(this.locale, "diag.check.remoteDaemon"),
+                status: "skip",
+                detail: "Daemon paused due to http.useLocalProxyConfiguration conflict.",
+              }
+            : {
+                id: "remoteDaemon",
+                label: t(this.locale, "diag.check.remoteDaemon"),
+                status: "fail",
+                detail: `Daemon UDS unreachable (${this.socketPath ?? "not initialized"})`,
+              },
+          ...extraChecks,
         ],
       };
     }
@@ -2813,6 +3103,7 @@ class RemoteExtensionController implements vscode.Disposable {
         }
       },
       onOpenSettings: (query) => this.openIdeSettings(query),
+      onResolveProxyScopeConflict: () => this.resolveProxyScopeConflict(),
       onDisableAndCleanup: () => this.disableAndCleanup(),
       onDispose: () => {
         this.panel = null;
@@ -2908,6 +3199,7 @@ class RemoteExtensionController implements vscode.Disposable {
     return {
       locale: this.locale,
       disabled: this.disabled,
+      conflictReason: this.conflictReason,
       role: this.role,
       windowId: this.windowId,
       remoteStatus: this.remoteStatus,
@@ -2940,7 +3232,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // 0-await synchronous early bind FIRST before any async work or heavy VS Code API calls!
   const initialConfig = readRuntimeConfig();
-  const daemonBootPromise = ensureRemoteDaemon(buildEnsureDaemonOptions(initialConfig));
+  const initialConflict = getProxyConflictReason(initialConfig);
+  const daemonBootPromise =
+    initialConflict === null ? ensureRemoteDaemon(buildEnsureDaemonOptions(initialConfig)) : null;
 
   const controller = new RemoteExtensionController(context, initialConfig);
   activeController = controller;

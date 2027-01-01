@@ -14,6 +14,7 @@ import {
   type LocalProxyType,
   type LocalWorkerStatus,
   type LogLevel,
+  type ProxyConflictReason,
   type RemoteRuntimeConfig,
   type RoutingMode,
 } from "@antigravity-tether/shared";
@@ -29,6 +30,7 @@ export interface RemoteSettingsUpdate {
 export interface PanelStatePayload {
   locale: "en" | "zh";
   disabled: boolean;
+  conflictReason: ProxyConflictReason | null;
   role: DaemonRole | null;
   windowId: string;
   remoteStatus: DaemonStatusSnapshot | null;
@@ -56,6 +58,7 @@ export interface PanelHostBridge {
   onShowRemoteLogs: () => Promise<void>;
   onShowLocalLogs: () => Promise<void>;
   onOpenSettings: (query?: string) => Promise<void>;
+  onResolveProxyScopeConflict: () => Promise<void>;
   onDisableAndCleanup: () => Promise<void>;
   onDispose?: () => void;
 }
@@ -81,6 +84,7 @@ type WebviewInboundMessage =
   | { type: "showRemoteLogs" }
   | { type: "showLocalLogs" }
   | { type: "openSettings"; query?: string }
+  | { type: "resolveProxyScopeConflict" }
   | { type: "disableAndCleanup" };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -101,6 +105,7 @@ function parseWebviewMessage(raw: unknown): WebviewInboundMessage | null {
     case "copyReport":
     case "showRemoteLogs":
     case "showLocalLogs":
+    case "resolveProxyScopeConflict":
     case "disableAndCleanup":
       return { type };
     case "toggleTerminalProxy":
@@ -342,6 +347,9 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
     stateReconnecting: isZh ? "重连中" : "Reconnecting",
     stateDisconnected: isZh ? "未连接" : "Disconnected",
     stateDisabled: isZh ? "已停用" : "Disabled",
+    stateProxyConflict: isZh ? "代理配置冲突" : "Proxy Conflict",
+    conflictBannerText: t(locale, "notify.proxyScopeConflict"),
+    btnResolveConflict: t(locale, "notify.action.disableLocalProxyConfig"),
     stateNormal: isZh ? "正常" : "Healthy",
     stateLocalDown: isZh ? "本地代理不可用" : "Local Proxy Down",
     reachable: isZh ? "可达" : "Reachable",
@@ -627,6 +635,25 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
     }
     .link-btn:hover {
       text-decoration: underline;
+    }
+
+    /* Conflict Warning Banner */
+    .conflict-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 11px 14px;
+      border-radius: 7px;
+      background: var(--t-warn-bg);
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      color: var(--t-fg);
+      font-size: 12.5px;
+    }
+    .conflict-banner-text {
+      flex: 1 1 320px;
+      line-height: 1.45;
     }
 
     /* Overview 3-column strip */
@@ -994,6 +1021,12 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         <button class="btn-danger-ghost" id="btn-cleanup" type="button">${escapeHtml(labels.btnCleanup)}</button>
       </div>
     </header>
+
+    <!-- Conflict Warning Banner -->
+    <section id="conflict-banner" class="conflict-banner hidden" role="alert">
+      <div class="conflict-banner-text">${escapeHtml(labels.conflictBannerText)}</div>
+      <button class="btn-primary" id="btn-resolve-conflict" type="button">${escapeHtml(labels.btnResolveConflict)}</button>
+    </section>
 
     <!-- 3-Column Compact Overview -->
     <section class="overview-grid">
@@ -1418,12 +1451,18 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
         const isDirectLocal = Boolean(activeLocalProxy && activeLocalProxy.type === "direct");
         const localDown = Boolean(!isDirectLocal && lp && !lp.ok);
 
+        const isProxyConflict = state.conflictReason === "useLocalProxyConfiguration";
+        $("conflict-banner").classList.toggle("hidden", state.disabled || !isProxyConflict);
+
         // Header status pill
         const headerPill = $("header-pill");
         const headerPillText = $("header-pill-text");
         if (state.disabled) {
           headerPill.className = "pill pill-neutral";
           headerPillText.textContent = I18N.stateDisabled;
+        } else if (isProxyConflict) {
+          headerPill.className = "pill pill-warn";
+          headerPillText.textContent = I18N.stateProxyConflict;
         } else if (localDown) {
           headerPill.className = "pill pill-fail";
           headerPillText.textContent = I18N.stateLocalDown;
@@ -1668,6 +1707,9 @@ function buildPanelHtml(locale: "en" | "zh", nonce: string): string {
       $("btn-logs").addEventListener("click", () => vscode.postMessage({ type: "showRemoteLogs" }));
       $("btn-ide-settings").addEventListener("click", () => vscode.postMessage({ type: "openSettings" }));
       $("btn-cleanup").addEventListener("click", () => vscode.postMessage({ type: "disableAndCleanup" }));
+      $("btn-resolve-conflict").addEventListener("click", () =>
+        vscode.postMessage({ type: "resolveProxyScopeConflict" }),
+      );
 
       // Overview inline probe
       $("btn-probe").addEventListener("click", () => vscode.postMessage({ type: "probeLocalProxy" }));
@@ -2030,6 +2072,9 @@ export function createTetherPanel(bridge: PanelHostBridge): TetherPanelControlle
         break;
       case "openSettings":
         void bridge.onOpenSettings(msg.query);
+        break;
+      case "resolveProxyScopeConflict":
+        void bridge.onResolveProxyScopeConflict();
         break;
       case "disableAndCleanup":
         void bridge.onDisableAndCleanup();

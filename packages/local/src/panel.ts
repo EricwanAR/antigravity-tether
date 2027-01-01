@@ -50,6 +50,7 @@ interface PanelStrings {
   labelTraffic: string;
   labelLastError: string;
   labelIdeVersion: string;
+  labelHostIde: string;
   labelRemoteStatus: string;
   btnRefresh: string;
   btnProbe: string;
@@ -86,6 +87,7 @@ function getPanelStrings(language: string): PanelStrings {
       labelTraffic: "上行 / 下行流量",
       labelLastError: "最近错误",
       labelIdeVersion: "Antigravity IDE 版本",
+      labelHostIde: "宿主 IDE",
       labelRemoteStatus: "远端扩展状态",
       btnRefresh: "刷新状态",
       btnProbe: "探测本地代理",
@@ -121,6 +123,7 @@ function getPanelStrings(language: string): PanelStrings {
     labelTraffic: "Upload / Download",
     labelLastError: "Last Error",
     labelIdeVersion: "Antigravity IDE Version",
+    labelHostIde: "Host IDE",
     labelRemoteStatus: "Remote Extension",
     btnRefresh: "Refresh",
     btnProbe: "Probe Local Proxy",
@@ -207,14 +210,23 @@ function renderHtml(
     : "0 B / 0 B";
   const lastError = workerStatus?.lastError ?? strings.none;
 
+  const ideVersionLabel = ideVersion.isAntigravityIde
+    ? strings.labelIdeVersion
+    : strings.labelHostIde;
   let ideVersionText: string;
-  if (ideVersion.raw) {
-    const statusLabel = ideVersion.meetsMinimum
-      ? strings.versionOk
-      : `${strings.versionLow} (>= ${ideVersion.minRequired})`;
-    ideVersionText = `${ideVersion.raw} (${statusLabel})`;
+  if (ideVersion.isAntigravityIde) {
+    if (ideVersion.raw) {
+      const statusLabel = ideVersion.meetsMinimum
+        ? strings.versionOk
+        : `${strings.versionLow} (>= ${ideVersion.minRequired})`;
+      ideVersionText = `${ideVersion.raw} (${statusLabel})`;
+    } else {
+      ideVersionText = strings.versionUnknown;
+    }
+  } else if (ideVersion.hostName && ideVersion.raw) {
+    ideVersionText = `${ideVersion.hostName} ${ideVersion.raw}`;
   } else {
-    ideVersionText = strings.versionUnknown;
+    ideVersionText = ideVersion.hostName ?? ideVersion.raw ?? strings.versionUnknown;
   }
 
   let remoteStatusText: string;
@@ -374,7 +386,7 @@ function renderHtml(
   <div class="card">
     <h2>${escapeHtml(strings.sectionEnv)}</h2>
     <div class="grid">
-      <div class="label">${escapeHtml(strings.labelIdeVersion)}</div>
+      <div class="label">${escapeHtml(ideVersionLabel)}</div>
       <div class="value mono">${escapeHtml(ideVersionText)}</div>
       <div class="label">${escapeHtml(strings.labelRemoteStatus)}</div>
       <div class="value">${escapeHtml(remoteStatusText)}</div>

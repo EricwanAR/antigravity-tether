@@ -14,6 +14,7 @@ import {
   CMD_LOCAL_UPDATE_PROXY,
   CMD_OPEN_PANEL,
   CMD_RECONNECT,
+  CMD_RESOLVE_PROXY_SCOPE_CONFLICT,
   CMD_RUN_DIAGNOSTICS,
   CMD_SHOW_LOCAL_LOGS,
   CMD_SHOW_REMOTE_LOGS,
@@ -58,6 +59,7 @@ const WORKER_REQUEST_TIMEOUT_MS = 12_000;
 const REMOTE_EXT_GRACE_DELAY_MS = 4_000;
 
 const HOVER_TRUSTED_COMMANDS: readonly string[] = [
+  CMD_RESOLVE_PROXY_SCOPE_CONFLICT,
   CMD_OPEN_PANEL,
   CMD_TOGGLE_PROXY_AGENT_TERMINAL,
   CMD_TOGGLE_ROUTING_MODE,
@@ -574,9 +576,14 @@ export function activate(context: vscode.ExtensionContext): void {
       ? t(lang, "localProxy.directLabel")
       : `${proxy.type}://${proxy.host}:${proxy.port}`;
 
+    const hasProxyConflict =
+      !remoteState?.disabled && remoteState?.conflictReason === "useLocalProxyConfiguration";
+
     let stateSummary: string;
     if (remoteState?.disabled) {
       stateSummary = isZh ? "已停用" : "Disabled";
+    } else if (hasProxyConflict) {
+      stateSummary = isZh ? "代理配置冲突" : "Proxy conflict";
     } else if (!isDirectProxy && localProxyReachable === false) {
       stateSummary = isZh ? "本地代理不可用" : "Local proxy down";
     } else if (remoteMissing) {
@@ -619,6 +626,12 @@ export function activate(context: vscode.ExtensionContext): void {
         remoteState?.routingMode === "domain"
           ? t(lang, "hover.switchToAuto")
           : t(lang, "hover.switchToDomain");
+
+      if (hasProxyConflict) {
+        lines.push(
+          `[${t(lang, "hover.resolveProxyConflict")}](command:${CMD_RESOLVE_PROXY_SCOPE_CONFLICT})  `,
+        );
+      }
 
       lines.push(
         `[${t(lang, "hover.openPanel")}](command:${CMD_OPEN_PANEL})  `,
@@ -664,12 +677,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const remoteActive =
       remoteContacted || vscode.extensions.getExtension(REMOTE_EXTENSION_ID) !== undefined;
     const isDirectProxy = readLocalProxyConfig().type === "direct";
+    const hasProxyConflict =
+      !remoteState?.disabled && remoteState?.conflictReason === "useLocalProxyConfiguration";
 
     let text: string;
     let isWarning = false;
 
     if (remoteState?.disabled) {
       text = `$(circle-slash) ${t(lang, "statusBar.disabled")}`;
+    } else if (hasProxyConflict) {
+      text = `$(warning) ${t(lang, "statusBar.proxyConflict")}`;
+      isWarning = true;
     } else if (!isDirectProxy && localProxyReachable === false) {
       text = `$(warning) ${t(lang, "statusBar.localProxyDown")}`;
       isWarning = true;
@@ -814,7 +832,12 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   // 2. Non-blocking Antigravity IDE version check (>= 2.6.0)
-  if (ideVersion.parsed !== null && !ideVersion.meetsMinimum && ideVersion.raw !== null) {
+  if (
+    ideVersion.isAntigravityIde &&
+    ideVersion.parsed !== null &&
+    !ideVersion.meetsMinimum &&
+    ideVersion.raw !== null
+  ) {
     void vscode.window.showWarningMessage(
       t(locale, "notify.ideVersionTooOld", {
         current: ideVersion.raw,
@@ -1029,6 +1052,10 @@ export function activate(context: vscode.ExtensionContext): void {
               typeof rawState.disabled === "boolean"
                 ? rawState.disabled
                 : (prev?.disabled ?? false),
+            conflictReason:
+              rawState.conflictReason !== undefined
+                ? rawState.conflictReason
+                : (prev?.conflictReason ?? null),
           };
         }
         updateStatusBar();

@@ -193,7 +193,7 @@ function resolveExtensionVersionFromContext(context: vscode.ExtensionContext): s
   }
   return typeof __ANTIGRAVITY_TETHER_VERSION__ === "string"
     ? __ANTIGRAVITY_TETHER_VERSION__
-    : "0.3.0";
+    : "0.4.0";
 }
 
 function waitSocketClose(sock: net.Socket, timeoutMs = 500): Promise<void> {

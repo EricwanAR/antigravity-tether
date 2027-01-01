@@ -4,6 +4,8 @@ All notable changes to **Antigravity Tether** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
 ### Highlights / 更新亮点
 
 - **VS Code Remote-SSH + `google.google-antigravity` Support**:

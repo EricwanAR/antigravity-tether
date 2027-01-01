@@ -461,7 +461,9 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
     });
     const targetPort = await listen(target);
 
-    const classifier = new ProcClassifier({ forceUnavailable: false });
+    // Isolate homeDir from real host ~/.gemini processes so diagnostics trackedCorePids
+    // (capped at 8 summary entries) deterministically includes this test's process.pid.
+    const classifier = new ProcClassifier({ forceUnavailable: false, homeDir: dir });
     const daemon = new RemoteProxyDaemon({
       remoteProxyPort: 0,
       tunnelPort: 0,

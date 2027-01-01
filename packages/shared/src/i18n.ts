@@ -9,6 +9,7 @@ const EN_MESSAGES = {
   "statusBar.disconnected": "Agy Tether: Disconnected",
   "statusBar.standby": "Agy Tether: Standby",
   "statusBar.disabled": "Agy Tether: Disabled",
+  "statusBar.proxyConflict": "Agy Tether: proxy conflict",
   "statusBar.localProxyDown": "Agy Tether: local proxy down",
   "statusBar.remoteMissing": "Agy Tether: remote missing",
   "statusBar.modeAgy": "Agy Tether: agy",
@@ -24,6 +25,7 @@ const EN_MESSAGES = {
 
   // Hover menu (icon-less bottom-left hover tooltip actions)
   "hover.openPanel": "Open Control Panel",
+  "hover.resolveProxyConflict": "Disable Local Proxy Config & Enable",
   "hover.enableAgentCmd": "Enable Proxy Agent Commands",
   "hover.disableAgentCmd": "Disable Proxy Agent Commands",
   "hover.enableGlobalProxy": "Enable Global Proxy",
@@ -110,7 +112,9 @@ const EN_MESSAGES = {
   "diag.check.remoteDaemon": "Remote Tether Daemon (UDS)",
   "diag.check.remoteProxy": "Remote Proxy Listener",
   "diag.check.procClassifier": "Linux /proc Process Classifier",
-  "diag.check.httpProxySetting": "Antigravity http.proxy Setting",
+  "diag.check.proxyScopeConflict": "Remote Proxy Scope (http.useLocalProxyConfiguration)",
+  "diag.check.httpProxySetting": "IDE http.proxy Setting",
+  "diag.check.httpProxySupport": "IDE http.proxySupport Setting",
   "diag.check.terminalEnv": "Integrated Terminal Proxy Environment",
   "diag.summary": "Diagnostics complete: {passed} passed, {warnings} warnings, {failed} failed.",
 
@@ -127,6 +131,9 @@ const EN_MESSAGES = {
     "Antigravity Tether failed to re-establish the reverse tunnel on port {port}. Stop forwarding port {port} in the Ports view, then click Reconnect.",
   "notify.action.openPortsView": "Open Ports View",
   "notify.action.reconnect": "Reconnect",
+  "notify.proxyScopeConflict":
+    "Antigravity Tether paused because \"http.useLocalProxyConfiguration\" is enabled in this remote window (writing http.proxy would overwrite your local IDE settings). Disable it for this remote host to enable Tether.",
+  "notify.action.disableLocalProxyConfig": "Disable Local Proxy Config & Enable",
   "notify.ideVersionTooOld":
     "Antigravity IDE {current} is older than the recommended minimum {minRequired}. Some Tether features may not work as expected.",
   "notify.localProxyUnreachable":
@@ -155,6 +162,7 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
   "statusBar.disconnected": "Agy Tether: 未连接",
   "statusBar.standby": "Agy Tether: 待机",
   "statusBar.disabled": "Agy Tether: 已停用",
+  "statusBar.proxyConflict": "Agy Tether: 代理配置冲突",
   "statusBar.localProxyDown": "Agy Tether: 本地代理不可用",
   "statusBar.remoteMissing": "Agy Tether: 远端未安装",
   "statusBar.modeAgy": "Agy Tether: agy",
@@ -169,6 +177,7 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
 
   // Hover menu (icon-less bottom-left hover tooltip actions)
   "hover.openPanel": "打开控制面板",
+  "hover.resolveProxyConflict": "关闭本地代理配置并启用",
   "hover.enableAgentCmd": "开启代理 Agent 执行的命令",
   "hover.disableAgentCmd": "关闭代理 Agent 执行的命令",
   "hover.enableGlobalProxy": "开启全局代理",
@@ -255,7 +264,9 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
   "diag.check.remoteDaemon": "远端 Tether 守护进程 (UDS)",
   "diag.check.remoteProxy": "远端代理监听端口",
   "diag.check.procClassifier": "Linux /proc 进程分类器",
-  "diag.check.httpProxySetting": "Antigravity http.proxy 配置",
+  "diag.check.proxyScopeConflict": "远端代理作用域 (http.useLocalProxyConfiguration)",
+  "diag.check.httpProxySetting": "IDE http.proxy 配置",
+  "diag.check.httpProxySupport": "IDE http.proxySupport 配置",
   "diag.check.terminalEnv": "集成终端代理环境变量",
   "diag.summary": "诊断完成：{passed} 项通过，{warnings} 项警告，{failed} 项失败。",
 
@@ -272,6 +283,9 @@ const ZH_MESSAGES: Record<I18nKey, string> = {
     "Antigravity Tether 未能恢复端口 {port} 的反向隧道。请在「端口」视图中停止转发端口 {port}，然后点击重连。",
   "notify.action.openPortsView": "打开端口视图",
   "notify.action.reconnect": "重连",
+  "notify.proxyScopeConflict":
+    "检测到当前远端窗口启用了「http.useLocalProxyConfiguration」（写入 http.proxy 会覆盖本机 IDE 设置），Antigravity Tether 已安全暂停。关闭该选项即可启用。",
+  "notify.action.disableLocalProxyConfig": "关闭本地代理配置并启用",
   "notify.ideVersionTooOld":
     "当前 Antigravity IDE 版本 {current} 低于推荐最低版本 {minRequired}，部分功能可能受限。",
   "notify.localProxyUnreachable":

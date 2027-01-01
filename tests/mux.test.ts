@@ -763,20 +763,57 @@ describe("shared utilities: version, domain, uri, and ipc/protocol", () => {
       assert.equal(r1.sourceField, "ideVersion");
       assert.equal(r1.raw, "2.6.3");
       assert.equal(r1.meetsMinimum, true);
+      assert.equal(r1.isAntigravityIde, true);
+      assert.equal(r1.hostName, null);
 
       writeFileSync(
         join(dir, "product.json"),
-        JSON.stringify({ antigravityVersion: "2.5.2", version: "2.7.0" }),
+        JSON.stringify({ antigravityVersion: "2.5.2", version: "2.7.0", nameLong: "Antigravity" }),
       );
       const r2 = detectAntigravityVersion(dir);
       assert.equal(r2.sourceField, "antigravityVersion");
       assert.equal(r2.raw, "2.5.2");
       assert.equal(r2.meetsMinimum, false);
+      assert.equal(r2.isAntigravityIde, true);
+      assert.equal(r2.hostName, "Antigravity");
 
       writeFileSync(join(dir, "product.json"), JSON.stringify({ version: "2.6.0" }));
       const r3 = detectAntigravityVersion(dir);
       assert.equal(r3.sourceField, "version");
       assert.equal(r3.meetsMinimum, true);
+      assert.equal(r3.isAntigravityIde, true);
+      assert.equal(r3.hostName, null);
+
+      // Non-Antigravity host (VS Code): skips >= 2.6.0 minimum version gate
+      writeFileSync(
+        join(dir, "product.json"),
+        JSON.stringify({
+          applicationName: "code",
+          nameShort: "Code",
+          nameLong: "Visual Studio Code",
+          version: "1.151.1",
+        }),
+      );
+      const r4 = detectAntigravityVersion(dir);
+      assert.equal(r4.sourceField, "version");
+      assert.equal(r4.raw, "1.151.1");
+      assert.equal(r4.isAntigravityIde, false);
+      assert.equal(r4.hostName, "Visual Studio Code");
+      assert.equal(r4.meetsMinimum, true);
+
+      // Antigravity IDE identified via identity fields even without ideVersion/antigravityVersion
+      writeFileSync(
+        join(dir, "product.json"),
+        JSON.stringify({
+          applicationName: "antigravity",
+          nameShort: "Antigravity",
+          version: "2.5.0",
+        }),
+      );
+      const r5 = detectAntigravityVersion(dir);
+      assert.equal(r5.isAntigravityIde, true);
+      assert.equal(r5.hostName, "Antigravity");
+      assert.equal(r5.meetsMinimum, false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

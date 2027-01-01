@@ -111,6 +111,8 @@ export type ConnectTunnelResult =
   | { ok: true; status: LocalWorkerStatus }
   | { ok: false; status: LocalWorkerStatus; error: string; fatal?: boolean };
 
+export type ProxyConflictReason = "useLocalProxyConfiguration";
+
 export interface RemoteStateNotification {
   windowId?: string;
   role: DaemonRole | null;
@@ -123,6 +125,7 @@ export interface RemoteStateNotification {
   remoteProxyPort?: number;
   tunnelPort?: number;
   disabled: boolean;
+  conflictReason?: ProxyConflictReason | null;
 }
 
 export type DiagnosticCheckStatus = "pass" | "warn" | "fail" | "skip";

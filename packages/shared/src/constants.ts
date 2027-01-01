@@ -29,6 +29,7 @@ export const CMD_TOGGLE_ROUTING_MODE = "antigravityTether.toggleRoutingMode" as 
 export const CMD_RUN_DIAGNOSTICS = "antigravityTether.runDiagnostics" as const;
 export const CMD_RECONNECT = "antigravityTether.reconnect" as const;
 export const CMD_DISABLE_AND_CLEANUP = "antigravityTether.disableAndCleanup" as const;
+export const CMD_RESOLVE_PROXY_SCOPE_CONFLICT = "antigravityTether.resolveProxyScopeConflict" as const;
 export const CMD_CONFIGURE_LOCAL_PROXY = "antigravityTether.configureLocalProxy" as const;
 export const CMD_SHOW_REMOTE_LOGS = "antigravityTether.showRemoteLogs" as const;
 export const CMD_SHOW_LOCAL_LOGS = "antigravityTether.showLocalLogs" as const;
@@ -92,6 +93,7 @@ export const DEFAULT_PROXY_DOMAINS: readonly string[] = Object.freeze([
   "*.pki.goog",
   "googleapis.com",
   "google.com",
+  "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
 ]);
 
 export const DEFAULT_NO_PROXY: readonly string[] = Object.freeze([

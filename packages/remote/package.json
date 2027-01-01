@@ -168,7 +168,8 @@
             "*.gvt2.com",
             "*.pki.goog",
             "googleapis.com",
-            "google.com"
+            "google.com",
+            "antigravity-cli-auto-updater-974169037036.us-central1.run.app"
           ],
           "scope": "machine",
           "description": "%config.proxyDomains%"

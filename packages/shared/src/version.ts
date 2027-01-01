@@ -17,6 +17,8 @@ export interface AntigravityVersionResult {
   meetsMinimum: boolean;
   minRequired: string;
   sourceField: VersionSourceField | null;
+  isAntigravityIde: boolean;
+  hostName: string | null;
   error?: string;
 }
 
@@ -89,6 +91,7 @@ export function isVersionAtLeast(current: string, minimum: string): boolean {
 /**
  * Reads `<appRoot>/product.json` and evaluates `ideVersion || antigravityVersion || version`
  * against the minimum required Antigravity IDE version (`>= 2.6.0`).
+ * For non-Antigravity hosts (e.g. VS Code), the Antigravity minimum version gate is skipped.
  */
 export function detectAntigravityVersion(
   appRoot: string,
@@ -106,6 +109,8 @@ export function detectAntigravityVersion(
       meetsMinimum: false,
       minRequired,
       sourceField: null,
+      isAntigravityIde: true,
+      hostName: null,
       error: `Failed to read ${productJsonPath}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -120,6 +125,8 @@ export function detectAntigravityVersion(
       meetsMinimum: false,
       minRequired,
       sourceField: null,
+      isAntigravityIde: true,
+      hostName: null,
       error: `Failed to parse ${productJsonPath}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -131,19 +138,58 @@ export function detectAntigravityVersion(
       meetsMinimum: false,
       minRequired,
       sourceField: null,
+      isAntigravityIde: true,
+      hostName: null,
       error: "product.json does not contain a JSON object",
     };
   }
 
   const record = data as Record<string, unknown>;
+  const nonEmptyTrimmed = (value: unknown): string | null =>
+    typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+
+  const hostName =
+    nonEmptyTrimmed(record["nameLong"]) ??
+    nonEmptyTrimmed(record["nameShort"]) ??
+    nonEmptyTrimmed(record["applicationName"]) ??
+    null;
+
+  let isAntigravityIde: boolean;
+  if (
+    nonEmptyTrimmed(record["ideVersion"]) !== null ||
+    nonEmptyTrimmed(record["antigravityVersion"]) !== null
+  ) {
+    isAntigravityIde = true;
+  } else {
+    const identityKeys = [
+      "applicationName",
+      "nameShort",
+      "nameLong",
+      "urlProtocol",
+      "dataFolderName",
+      "serverDataFolderName",
+    ] as const;
+    const identityValues: string[] = [];
+    for (const key of identityKeys) {
+      const val = nonEmptyTrimmed(record[key]);
+      if (val !== null) {
+        identityValues.push(val);
+      }
+    }
+    isAntigravityIde =
+      identityValues.length === 0
+        ? true
+        : identityValues.some((v) => v.toLowerCase().includes("antigravity"));
+  }
+
   const fields: readonly VersionSourceField[] = ["ideVersion", "antigravityVersion", "version"];
   let raw: string | null = null;
   let sourceField: VersionSourceField | null = null;
 
   for (const field of fields) {
-    const value = record[field];
-    if (typeof value === "string" && value.trim().length > 0) {
-      raw = value.trim();
+    const value = nonEmptyTrimmed(record[field]);
+    if (value !== null) {
+      raw = value;
       sourceField = field;
       break;
     }
@@ -156,6 +202,8 @@ export function detectAntigravityVersion(
       meetsMinimum: false,
       minRequired,
       sourceField: null,
+      isAntigravityIde,
+      hostName,
       error: "No version field (ideVersion, antigravityVersion, version) found in product.json",
     };
   }
@@ -168,12 +216,14 @@ export function detectAntigravityVersion(
       meetsMinimum: false,
       minRequired,
       sourceField,
+      isAntigravityIde,
+      hostName,
       error: `Unable to parse semver from "${raw}"`,
     };
   }
 
   const minParsed = parseSemver(minRequired);
-  const meetsMinimum = minParsed !== null && compareSemver(parsed, minParsed) >= 0;
+  const meetsMinimum = !isAntigravityIde || (minParsed !== null && compareSemver(parsed, minParsed) >= 0);
 
   return {
     raw,
@@ -181,5 +231,7 @@ export function detectAntigravityVersion(
     meetsMinimum,
     minRequired,
     sourceField,
+    isAntigravityIde,
+    hostName,
   };
 }

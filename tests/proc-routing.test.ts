@@ -561,10 +561,10 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
     }
   });
 
-  it("ships exact 11 Google/Antigravity DEFAULT_PROXY_DOMAINS and default ports 17890/17891", () => {
+  it("ships exact 12 Google/Antigravity DEFAULT_PROXY_DOMAINS and default ports 17890/17891", () => {
     assert.equal(DEFAULT_REMOTE_PROXY_PORT, 17890);
     assert.equal(DEFAULT_TUNNEL_PORT, 17891);
-    assert.equal(DEFAULT_PROXY_DOMAINS.length, 11);
+    assert.equal(DEFAULT_PROXY_DOMAINS.length, 12);
     for (const required of [
       "*.googleapis.com",
       "*.google.com",
@@ -577,11 +577,13 @@ describe("Linux /proc classification, hot switching, and domain fallback", () =>
       "*.pki.goog",
       "googleapis.com",
       "google.com",
+      "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
     ]) {
       assert.ok(DEFAULT_PROXY_DOMAINS.includes(required), `Missing ${required}`);
     }
     assert.equal(DEFAULT_PROXY_DOMAINS.includes("open-vsx.org"), false);
     assert.equal(DEFAULT_PROXY_DOMAINS.includes("*.open-vsx.org"), false);
+    assert.equal(DEFAULT_PROXY_DOMAINS.includes("*.run.app"), false);
   });
 
   it("hot-switches routingMode auto <-> domain (domain-manual) and global proxy without restart", async () => {

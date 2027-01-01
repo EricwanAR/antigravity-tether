@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Tether</h1>
 
 <p align="center">
-  为 <strong>Antigravity IDE (≥ 2.6.0) Remote-SSH</strong> 打造的轻量级反向代理隧道扩展套件
+  为 <strong>Antigravity IDE (≥ 2.6.0) Remote-SSH</strong> 与 <strong>VS Code Remote-SSH + Google Antigravity (<code>google.google-antigravity</code>)</strong> 打造的轻量级反向代理隧道扩展套件
 </p>
 
 <p align="center">
@@ -16,12 +16,12 @@
 
 ---
 
-在 Remote-SSH 远程开发时，远程主机往往无法直连 Google / Antigravity 服务。**Antigravity Tether** 通过 IDE 原生端口转发通道将你本机的 HTTP / SOCKS5 代理或本机网络栈（TUN / VPN / 直连）安全桥接到远程开发机，让 `agy` 与 IDE 核心服务开箱即用，同时默认保留远程终端的原生服务器直连带宽。
+在 Remote-SSH 远程开发时（无论是 Antigravity IDE 还是安装了 `google.google-antigravity` 扩展的 VS Code），远程主机往往无法直连 Google / Antigravity 服务。**Antigravity Tether** 通过 IDE 原生端口转发通道将你本机的 HTTP / SOCKS5 代理或本机网络栈（TUN / VPN / 直连）安全桥接到远程开发机，让 `agy` 与核心服务开箱即用，同时默认保留远程终端的原生服务器直连带宽。
 
 ## 为什么用它
 
 - **不改 `~/.ssh/config`，无需常驻本地窗口**：区别于 `antigravity-ssh-proxy`，不需要专门保持一个本地会话窗口常开，Recent Connections 和 Current Window 直接可用。
-- **不修改 `agy`，原生机制接入**：完全基于 Antigravity IDE `>= 2.6.0` 原生支持的 Machine 级 `http.proxy`，不篡改任何 IDE 二进制或版本文件。
+- **不修改 `agy`，原生机制接入**：完全基于 Antigravity IDE `>= 2.6.0` 与 VS Code Remote-SSH 原生支持的 Machine 级 `http.proxy`，不篡改任何 IDE 二进制或版本文件。
 - **纯 Node.js，零二进制依赖**：不包含任何预编译二进制或原生扩展，Linux `x86_64` / `ARM64` / Docker 容器通用，无需担心 glibc 兼容问题。
 - **默认只代理 `agy`，终端跑满原生带宽**：在 Linux 下自动按进程分流，默认放行 `curl`、`pip`、`git`、`huggingface-cli` 等远程直连；需要时可在状态栏一键热切换「代理 Agent 执行的命令」或「域名模式」，无需重启。
 - **多窗口热备、空闲自动释放、一键无痕清理**：同一远程主机打开多个窗口时自动热备接管；所有窗口关闭后空闲 15 分钟自动退出；一键停用可无损还原用户原有代理配置。
@@ -30,7 +30,7 @@
 
 ## 快速开始
 
-> **前置条件**：Antigravity IDE `>= 2.6.0`，本机已运行可用的 HTTP / SOCKS5 代理（默认 `127.0.0.1:7890`），或本机处于 TUN 代理 / VPN / 可直连 Google 与 Antigravity 的网络环境（可在面板中切换为 `直连 / TUN` 模式）。
+> **前置条件**：Antigravity IDE `>= 2.6.0`（或 VS Code Remote-SSH + `Google Antigravity` / `google.google-antigravity` 扩展），本机已运行可用的 HTTP / SOCKS5 代理（默认 `127.0.0.1:7890`），或本机处于 TUN 代理 / VPN / 可直连 Google 与 Antigravity 的网络环境（可在面板中切换为 `直连 / TUN` 模式）。
 
 ### 1. 获取安装包
 
@@ -88,9 +88,9 @@
 | `antigravityTether.remoteIdleTimeoutMinutes` | `15` | 所有远端窗口关闭后，守护进程空闲多久自动退出（分钟） |
 | `antigravityTether.bootQueueTimeoutMs` | `12000` | 启动期间在隧道就绪前暂存早期请求的最大等待时间（毫秒） |
 | `antigravityTether.directDomains` | `[]` | 强制直连域名（支持 `*.example.com`），优先级高于代理规则 |
-| `antigravityTether.proxyDomains` | 11 项默认域名 | 域名模式（手动或降级）下走隧道的域名列表 |
+| `antigravityTether.proxyDomains` | 12 项默认域名 | 域名模式（手动或降级）下走隧道的域名列表 |
 
-- **默认 `proxyDomains`（11 项）**：`*.googleapis.com`、`*.google.com`、`*.googleusercontent.com`、`*.gstatic.com`、`antigravity.google`、`*.antigravity.google`、`*.gvt1.com`、`*.gvt2.com`、`*.pki.goog`、`googleapis.com`、`google.com`。如需经隧道访问 Open VSX，可自行将 `open-vsx.org`、`*.open-vsx.org` 加入此列表。
+- **默认 `proxyDomains`（12 项）**：`*.googleapis.com`、`*.google.com`、`*.googleusercontent.com`、`*.gstatic.com`、`antigravity.google`、`*.antigravity.google`、`*.gvt1.com`、`*.gvt2.com`、`*.pki.goog`、`googleapis.com`、`google.com`、`antigravity-cli-auto-updater-974169037036.us-central1.run.app`。如需经隧道访问 Open VSX，可自行将 `open-vsx.org`、`*.open-vsx.org` 加入此列表。
 - **默认直连绕过（`NO_PROXY`）**：`localhost`、`127.0.0.1`、`::1`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`*.local`。
 
 </details>
@@ -120,7 +120,7 @@
 ```mermaid
 flowchart LR
   subgraph Local["本地机器 (Local)"]
-    IDE["Local Antigravity IDE"] --> LExt["tether-local (UI / 状态栏)"]
+    IDE["Local Antigravity IDE / VS Code"] --> LExt["tether-local (UI / 状态栏)"]
     LExt --> LWorker["local-tunnel-worker (独立进程)"]
     LWorker -->|"HTTP / SOCKS5 / Direct (OS 网络栈)"| LProxy["本地代理 或 本机 TUN / 直连出口"]
   end
@@ -146,6 +146,7 @@ flowchart LR
 - **查看日志**：在 Output 面板分别查看 `Antigravity Tether (Remote)` 与 `Antigravity Tether (Local)`；远端守护进程同时将轮转日志（单文件上限 2 MiB，权限 `0600`）写入当前用户独占的 `0700` 目录 `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`。
 - **本地代理不可达**：点击控制面板「运行诊断」检查本机代理端口（默认 `7890`）与协议类型（HTTP / SOCKS5）；若本机使用 TUN / VPN 或本身可直连，可直接切换为 `直连 / TUN`（`direct`）模式。
 - **Docker 软链接 `.gemini` 或受限容器**：软链接挂载的 `~/.gemini` 会自动解析真实路径识别 `agy`；若容器启用了 `hidepid` 限制读取 `/proc`，守护进程会自动降级为域名模式并在面板标示。
+- **VS Code 代理作用域冲突与 `http.proxySupport`**：若远端窗口开启了 `http.useLocalProxyConfiguration` 且同时启用了 `autoConfigureHttpProxy`，写入 `http.proxy` 会覆盖本机 IDE 设置——此时扩展会自动安全暂停（状态栏与面板会提示冲突），并在控制面板与弹窗中提供一键关闭 `http.useLocalProxyConfiguration` 的按钮；此外，请勿将 `http.proxySupport` 设为 `"off"`，否则 VS Code 与 `google.google-antigravity` 不会继承代理设置（可在「运行诊断」中查看检查结果）。
 
 </details>
 

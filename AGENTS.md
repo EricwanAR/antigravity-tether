@@ -12,7 +12,7 @@ This document captures the frozen architectural constraints, module boundaries, 
 2. **Never modify `~/.ssh/config` or tamper with `agy`**:
    - Never write `Include`, `RemoteForward`, or `ControlMaster` into `~/.ssh/config`.
    - Never modify `~/.gemini/bin/agy`, `agy.version.json`, or inject `LD_PRELOAD` / `ptrace`.
-   - Integrate strictly through Antigravity IDE `>= 2.6.0` Machine-level `http.proxy`, `http.noProxy`, and `remote.portsAttributes`.
+   - Integrate strictly through Machine-level `http.proxy`, `http.noProxy`, and `remote.portsAttributes` in both Antigravity IDE `>= 2.6.0` and VS Code Remote-SSH (`google.google-antigravity`), with the `http.useLocalProxyConfiguration` conflict safety fuse (pause writes and prompt before overwriting local IDE settings).
 3. **Data plane isolated in standalone workers over binary TCP Mux**:
    - Never proxy network payload traffic through VS Code `executeCommand` / Extension Host JSON-RPC (`executeCommand` is control plane only).
    - Standalone worker bundles (`local-tunnel-worker.js`, `remote-proxy-worker.js`) MUST NOT import `vscode`.
@@ -56,7 +56,7 @@ This document captures the frozen architectural constraints, module boundaries, 
 - Single bottom-left status bar item owned by `packages/local`: prefix `Agy Tether:`, alignment `Left, 100`, `id: "antigravityTether.status"`, `name: "Antigravity Tether"`.
 - Left-click opens the Control Panel directly; hover shows an icon-less anchored `MarkdownString` menu with explicit `isTrusted: { enabledCommands: [...] }` allowlist.
 - Control Panel (`packages/remote/src/panel.ts`): top-center toast, keep `↻` refresh icon, non-highlighted secondary Reconnect button, no log path in header meta row, hide window-role badge when `<= 1` window, uniform settings rows without repeated "instant effect" tags, Row 1 Routing Mode (`auto` / `domain`), Row 2 dynamic label (`Proxy Agent Commands` ↔ `Global Proxy` with no parenthetical), Row 3 inline local proxy edit with edit-revision guard, Row 4 log level + log viewers, collapsible More Settings without `"Click to expand"` copy.
-- Default ports remain `17890` / `17891`; `DEFAULT_PROXY_DOMAINS` remains the exact 11 Google/Antigravity domains (no `open-vsx.org`).
+- Default ports remain `17890` / `17891`; `DEFAULT_PROXY_DOMAINS` remains the exact 12 Google/Antigravity domains (including `antigravity-cli-auto-updater-974169037036.us-central1.run.app`, no `open-vsx.org`).
 
 ---
 

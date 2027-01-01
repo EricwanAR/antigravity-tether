@@ -1,5 +1,5 @@
 {
-  "description": "Antigravity Tether 远端进程感知 HTTP 代理守护进程与反向隧道服务端。",
+  "description": "Antigravity Tether 远端进程感知 HTTP 代理守护进程与反向隧道服务端（支持 Antigravity IDE 与 VS Code google.google-antigravity 扩展）。",
   "cmd.openPanel": "打开控制面板",
   "cmd.toggleProxyAgentTerminal": "切换代理 Agent 执行的命令",
   "cmd.toggleRoutingMode": "切换分流识别模式（自动 / 域名模式）",
@@ -15,7 +15,7 @@
   "config.logLevel": "远端 Tether 守护进程的日志级别（debug 包含逐条请求分流判定明细；默认：info）。",
   "config.remoteIdleTimeoutMinutes": "当所有 IDE 窗口断开且无活跃隧道时，后台远端守护进程自动退出的空闲分钟数（默认：15 分钟）。",
   "config.bootQueueTimeoutMs": "隧道尚未就绪时，Boot Hold Queue 在内存中挂起等待 IDE / Agy 代理连接的最大毫秒数（默认：12000 毫秒）。",
-  "config.autoConfigureHttpProxy": "自动配置 Antigravity IDE 的 Remote Machine 级 http.proxy 与 http.noProxy 设置。",
+  "config.autoConfigureHttpProxy": "自动配置 Antigravity IDE 或 VS Code（google.google-antigravity）的 Remote Machine 级 http.proxy 与 http.noProxy 设置。",
   "config.directDomains": "始终绕过反向隧道、由远端主机直接访问的域名或 CIDR 规则列表。",
   "config.proxyDomains": "在域名模式或 Linux /proc 进程识别降级时，走反向隧道代理的域名规则列表。"
 }

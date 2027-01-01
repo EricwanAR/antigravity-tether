@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Tether</h1>
 
 <p align="center">
-  Lightweight reverse proxy tunnel extension suite for <strong>Antigravity IDE (≥ 2.6.0) Remote-SSH</strong>
+  Lightweight reverse proxy tunnel extension suite for <strong>Antigravity IDE (≥ 2.6.0) Remote-SSH</strong> and <strong>VS Code Remote-SSH + Google Antigravity (<code>google.google-antigravity</code>)</strong>
 </p>
 
 <p align="center">
@@ -16,12 +16,12 @@
 
 ---
 
-When developing over Remote-SSH on hosts without direct access to Google or Antigravity services, **Antigravity Tether** bridges your local HTTP / SOCKS5 proxy or local OS network stack (TUN / VPN / direct network) into the remote host over the IDE's native port-forwarding channel. It keeps `agy` and core IDE services connected out of the box while letting remote terminal commands use full native server bandwidth by default.
+When developing over Remote-SSH (using either Antigravity IDE or VS Code with the `google.google-antigravity` extension) on hosts without direct access to Google or Antigravity services, **Antigravity Tether** bridges your local HTTP / SOCKS5 proxy or local OS network stack (TUN / VPN / direct network) into the remote host over the IDE's native port-forwarding channel. It keeps `agy` and core services connected out of the box while letting remote terminal commands use full native server bandwidth by default.
 
 ## Why Antigravity Tether
 
 - **Zero `~/.ssh/config` edits, no persistent local window required**: Unlike `antigravity-ssh-proxy`, you do not need to keep a dedicated local session window open — works directly with Recent Connections and Current Window.
-- **No `agy` tampering, native integration**: Relies solely on Antigravity IDE `>= 2.6.0`'s native Machine-level `http.proxy` support without touching any IDE binary or version file.
+- **No `agy` tampering, native integration**: Relies solely on native Machine-level `http.proxy` support in Antigravity IDE `>= 2.6.0` and VS Code Remote-SSH without touching any IDE binary or version file.
 - **Pure Node.js, zero native binaries**: No compiled binaries or native addons — works cleanly across Linux `x86_64`, `ARM64`, and Docker containers without glibc headaches.
 - **Process-aware routing with zero-restart hot toggle**: On Linux, routes `agy` and core IDE processes through the tunnel while keeping `curl`, `pip`, `git`, and `huggingface-cli` direct by default. Toggle **Proxy Agent Commands** or switch to **Domain Mode** live from the status bar without reloading.
 - **Multi-window failover, idle auto-exit & clean restore**: Multiple windows on the same host share one daemon with automatic failover, exit automatically after 15 minutes idle, and cleanly restore your original proxy settings when disabled.
@@ -30,7 +30,7 @@ When developing over Remote-SSH on hosts without direct access to Google or Anti
 
 ## Quick Start
 
-> **Prerequisites**: Antigravity IDE `>= 2.6.0` and either a running local HTTP / SOCKS5 proxy (default `127.0.0.1:7890`) or a local machine with TUN / VPN / direct access to Google and Antigravity services (switchable to `Direct / TUN` mode in the Control Panel).
+> **Prerequisites**: Antigravity IDE `>= 2.6.0` (or VS Code Remote-SSH with the `Google Antigravity` / `google.google-antigravity` extension), and either a running local HTTP / SOCKS5 proxy (default `127.0.0.1:7890`) or a local machine with TUN / VPN / direct access to Google and Antigravity services (switchable to `Direct / TUN` mode in the Control Panel).
 
 ### 1. Download the VSIX packages
 
@@ -88,9 +88,9 @@ Most settings can be changed directly in the Control Panel or under `antigravity
 | `antigravityTether.remoteIdleTimeoutMinutes` | `15` | Idle minutes after all remote windows close before the daemon exits |
 | `antigravityTether.bootQueueTimeoutMs` | `12000` | Max milliseconds to hold early startup requests while the tunnel connects |
 | `antigravityTether.directDomains` | `[]` | Always-direct domain rules (`*.example.com`), highest priority |
-| `antigravityTether.proxyDomains` | 11 defaults | Tunnel domain allowlist used in manual or fallback Domain Mode |
+| `antigravityTether.proxyDomains` | 12 defaults | Tunnel domain allowlist used in manual or fallback Domain Mode |
 
-- **Default `proxyDomains` (11 entries)**: `*.googleapis.com`, `*.google.com`, `*.googleusercontent.com`, `*.gstatic.com`, `antigravity.google`, `*.antigravity.google`, `*.gvt1.com`, `*.gvt2.com`, `*.pki.goog`, `googleapis.com`, `google.com`. Add `open-vsx.org` / `*.open-vsx.org` manually if your network requires tunneling Open VSX.
+- **Default `proxyDomains` (12 entries)**: `*.googleapis.com`, `*.google.com`, `*.googleusercontent.com`, `*.gstatic.com`, `antigravity.google`, `*.antigravity.google`, `*.gvt1.com`, `*.gvt2.com`, `*.pki.goog`, `googleapis.com`, `google.com`, `antigravity-cli-auto-updater-974169037036.us-central1.run.app`. Add `open-vsx.org` / `*.open-vsx.org` manually if your network requires tunneling Open VSX.
 - **Default `NO_PROXY` bypass**: `localhost`, `127.0.0.1`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `*.local`.
 
 </details>
@@ -120,7 +120,7 @@ Most settings can be changed directly in the Control Panel or under `antigravity
 ```mermaid
 flowchart LR
   subgraph Local["Local Machine"]
-    IDE["Local Antigravity IDE"] --> LExt["tether-local (UI / Status Bar)"]
+    IDE["Local Antigravity IDE / VS Code"] --> LExt["tether-local (UI / Status Bar)"]
     LExt --> LWorker["local-tunnel-worker (Subprocess)"]
     LWorker -->|"HTTP / SOCKS5 / Direct (OS Stack)"| LProxy["Local Proxy or Local TUN / Direct Egress"]
   end
@@ -146,6 +146,7 @@ All proxy data-plane traffic runs inside isolated Node.js worker subprocesses ov
 - **Logs**: Open `Antigravity Tether (Remote)` or `Antigravity Tether (Local)` in the Output panel. The remote daemon also writes rotating `0600` logs (2 MiB cap) inside a per-user `0700` directory at `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`.
 - **Local proxy unreachable**: Run **Diagnostics** from the Control Panel to verify your local proxy port (default `7890`) and protocol (`http` / `socks5`), or switch to `Direct / TUN` (`direct`) mode if your local machine uses TUN / VPN / direct access.
 - **Symlinked `.gemini` or restricted containers**: Symlinked `~/.gemini` mounts are resolved automatically via `realpath`. If `/proc` is restricted (e.g. `hidepid`), the daemon automatically falls back to Domain Mode and indicates this in the panel.
+- **VS Code proxy scope conflict & `http.proxySupport`**: If `http.useLocalProxyConfiguration` is `true` in a remote window while `autoConfigureHttpProxy` is enabled, writing `http.proxy` would overwrite your local IDE settings — Antigravity Tether safely pauses (showing the conflict in the status bar and Control Panel) and offers a one-click button to disable `http.useLocalProxyConfiguration`. Also avoid setting `http.proxySupport` to `"off"`, as that prevents VS Code and `google.google-antigravity` from propagating proxy settings (flagged by **Run Diagnostics**).
 
 </details>
 

@@ -1,5 +1,5 @@
 {
-  "description": "Remote-side process-aware HTTP proxy daemon and reverse tunnel endpoint for Antigravity Tether.",
+  "description": "Remote-side process-aware HTTP proxy daemon and reverse tunnel endpoint for Antigravity Tether (supports Antigravity IDE and VS Code with google.google-antigravity).",
   "cmd.openPanel": "Open Control Panel",
   "cmd.toggleProxyAgentTerminal": "Toggle Proxy Agent Commands",
   "cmd.toggleRoutingMode": "Switch Routing Mode (Auto / Domain)",
@@ -15,7 +15,7 @@
   "config.logLevel": "Log verbosity for the remote Tether daemon (debug includes per-request routing decisions; default: info).",
   "config.remoteIdleTimeoutMinutes": "Minutes of continuous inactivity (zero connected IDE windows and zero active tunnels) before the background remote daemon automatically exits.",
   "config.bootQueueTimeoutMs": "Maximum milliseconds to hold incoming IDE/Agy proxy connections in the Boot Hold Queue while waiting for the reverse tunnel to connect.",
-  "config.autoConfigureHttpProxy": "Automatically configure Machine-level http.proxy and http.noProxy settings in Antigravity IDE.",
+  "config.autoConfigureHttpProxy": "Automatically configure Machine-level http.proxy and http.noProxy settings in Antigravity IDE or VS Code (google.google-antigravity).",
   "config.directDomains": "Domain or CIDR patterns that always bypass the reverse tunnel and connect directly from the remote host.",
   "config.proxyDomains": "Domain patterns routed through the reverse tunnel in domain mode or when Linux /proc process classification falls back to domain-based routing."
 }

@@ -31,6 +31,7 @@ function loadManifestConfigDefaults(): Record<string, unknown> {
 const REMOTE_MANIFEST_DEFAULTS = loadManifestConfigDefaults();
 
 export interface HarnessPanelBridge {
+  getState?(): unknown;
   onSaveRemoteSettings(settings: {
     remoteProxyPort: number;
     tunnelPort: number;
@@ -40,6 +41,7 @@ export interface HarnessPanelBridge {
   }): Promise<{ restarted: boolean; pendingEnable?: boolean }>;
   onReconnect(): Promise<void>;
   onSaveLocalProxy?(cfg: LocalProxyConfig): Promise<unknown>;
+  onResolveProxyScopeConflict?(): Promise<void>;
 }
 
 export interface HarnessHooks {
@@ -52,6 +54,7 @@ export interface HarnessHooks {
   onStateUpdate?: (key: string, val: unknown) => void | Promise<void>;
   onAsExternalUri?: (uriStr: string) => string | Promise<string>;
   onConnectTunnel?: (arg: unknown) => unknown | Promise<unknown>;
+  onShowWarningMessage?: (msg: string, items: unknown[]) => unknown | Promise<unknown>;
 }
 
 export interface HarnessEnv {
@@ -61,6 +64,7 @@ export interface HarnessEnv {
   commands: Map<string, (...args: unknown[]) => unknown>;
   executedCommands: Array<{ id: string; args: unknown[] }>;
   connectTunnelCalls: Array<Record<string, unknown>>;
+  notifyRemoteStateCalls: Array<Record<string, unknown>>;
   asExternalUriCalls: string[];
   warnings: string[];
   errors: string[];
@@ -228,6 +232,8 @@ export function createRemoteExtensionHarness(
     hooks?: HarnessHooks;
     bundlePath?: string;
     tmpDir?: string;
+    globalRemoteKeys?: Set<string>;
+    includeGlobalRemoteValue?: boolean;
   },
 ): HarnessEnv {
   const ownedTmpDir = options?.tmpDir === undefined;
@@ -240,6 +246,7 @@ export function createRemoteExtensionHarness(
   const executedCommands: Array<{ id: string; args: unknown[] }> = [];
   const cfgListeners: Array<(ev: { affectsConfiguration(s: string): boolean }) => void> = [];
   const connectTunnelCalls: Array<Record<string, unknown>> = [];
+  const notifyRemoteStateCalls: Array<Record<string, unknown>> = [];
   const asExternalUriCalls: string[] = [];
   const warnings: string[] = [];
   const errors: string[] = [];
@@ -276,8 +283,12 @@ export function createRemoteExtensionHarness(
         show() {},
         dispose() {},
       }),
-      showWarningMessage: async (m: unknown) => {
-        warnings.push(String(m));
+      showWarningMessage: async (m: unknown, ...items: unknown[]) => {
+        const msg = String(m);
+        warnings.push(msg);
+        if (hooks.onShowWarningMessage) {
+          return hooks.onShowWarningMessage(msg, items);
+        }
         return "Disable & Clean Up";
       },
       showErrorMessage: async (m: unknown) => {
@@ -307,6 +318,11 @@ export function createRemoteExtensionHarness(
           }
           return { ok: true, status: makeConnectedLocalStatus() };
         }
+        if (id === "antigravityTether.internal.local.notifyRemoteState") {
+          if (arg && typeof arg === "object") {
+            notifyRemoteStateCalls.push(cloneValue(arg as Record<string, unknown>));
+          }
+        }
         const handler = commands.get(id);
         if (handler) {
           return handler(...args);
@@ -329,8 +345,14 @@ export function createRemoteExtensionHarness(
         inspect: (k: string) => {
           const full = `${section}.${k}`;
           hooks.onInspect?.(full, globalCfg);
+          const hasGlobalRemote =
+            options?.includeGlobalRemoteValue === true ||
+            Boolean(options?.globalRemoteKeys?.has(full));
           return {
             globalValue: full in globalCfg ? cloneValue(globalCfg[full]) : undefined,
+            ...(hasGlobalRemote
+              ? { globalRemoteValue: full in globalCfg ? cloneValue(globalCfg[full]) : undefined }
+              : {}),
             defaultValue:
               full in REMOTE_MANIFEST_DEFAULTS
                 ? cloneValue(REMOTE_MANIFEST_DEFAULTS[full])
@@ -386,6 +408,7 @@ export function createRemoteExtensionHarness(
     commands,
     executedCommands,
     connectTunnelCalls,
+    notifyRemoteStateCalls,
     asExternalUriCalls,
     warnings,
     errors,
@@ -394,7 +417,10 @@ export function createRemoteExtensionHarness(
     ctx,
     fireConfigChange: (section = "antigravityTether") => {
       for (const cb of cfgListeners) {
-        cb({ affectsConfiguration: (s) => s === section });
+        cb({
+          affectsConfiguration: (s) =>
+            s === section || section.startsWith(`${s}.`) || s.startsWith(`${section}.`),
+        });
       }
     },
     getPanelBridge: () => panelBridge,

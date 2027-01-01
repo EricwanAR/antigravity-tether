@@ -39,12 +39,12 @@ On-demand module and cross-boundary contract index for Antigravity Tether (`v0.4
 
 | Path | Lines | Responsibility | Key Entry Symbols |
 | --- | ---: | --- | --- |
-| `src/extension.ts` | 1186 | Remote controller coordinator, activation/lifecycle, command wiring, delegates settings/daemon/tunnel/diagnostics/panel | `activate`, `deactivate` |
-| `src/remote-config.ts` | 429 | Remote runtime config parsing, conflict detection, V2 backup/pending-write types, field-level `portsAttributes` helpers, error classes | `readRuntimeConfig`, `getProxyConflictReason`, `reconcilePendingNoProxyWrite`, `buildFieldLevelPortAttrRecord`, `restoreFieldLevelPortAttr`, `DaemonPortMismatchError`, `SettingsRollbackError`, `MultiWindowPortConflictError` |
+| `src/extension.ts` | 1177 | Remote controller coordinator, activation/lifecycle, command wiring, delegates settings/daemon/tunnel/diagnostics/panel | `activate`, `deactivate` |
+| `src/remote-config.ts` | 332 | Remote runtime config parsing, conflict detection, V2 backup/pending-write types, field-level `portsAttributes` helpers, error classes | `readRuntimeConfig`, `getProxyConflictReason`, `reconcilePendingNoProxyWrite`, `buildFieldLevelPortAttrRecord`, `restoreFieldLevelPortAttr`, `DaemonPortMismatchError`, `SettingsRollbackError`, `MultiWindowPortConflictError` |
 | `src/machine-settings.ts` | 529 | Machine-level `http.proxy`, `http.noProxy`, `remote.portsAttributes` ownership, V2 backup/restore, rollback, convergence, conflict fuse | `MachineSettingsManager`, `MachineSettingsManagerDeps` |
-| `src/config-coordinator.ts` | 435 | Serialized config change handling, port reconfiguration with rollback, multi-window port conflict guard, surviving non-port reconciliation | `ConfigCoordinator`, `ConfigCoordinatorDeps` |
-| `src/daemon-client.ts` | 430 | UDS NDJSON IPC client to `remote-proxy-worker`, `HELLO`/reconnect/heartbeat, request-response correlation, graceful shutdown | `DaemonUdsClient`, `DaemonUdsClientDeps` |
-| `src/tunnel-connector.ts` | 338 | Leader/Standby reverse tunnel establishment via `asExternalUri`, single-execution guard, local `connectTunnel`/`disconnectTunnel` | `TunnelConnector`, `TunnelConnectorDeps` |
+| `src/config-coordinator.ts` | 443 | Serialized config change handling, port reconfiguration with rollback, multi-window port conflict guard, surviving non-port reconciliation | `ConfigCoordinator`, `ConfigCoordinatorDeps` |
+| `src/daemon-client.ts` | 455 | UDS NDJSON IPC client to `remote-proxy-worker`, `HELLO`/reconnect/heartbeat, request-response correlation, graceful shutdown | `DaemonUdsClient`, `DaemonUdsClientDeps`, `WelcomeMessage` |
+| `src/tunnel-connector.ts` | 396 | Leader/Standby reverse tunnel establishment via `asExternalUri`, single-execution guard, local `connectTunnel`/`disconnectTunnel` & status envelope parsing | `TunnelConnector`, `TunnelConnectorDeps`, `unwrapLocalStatusResponse` |
 | `src/diagnostics.ts` | 382 | Full local+remote diagnostics orchestration, IDE version & cold-start `agy` checks, remote QuickPick menu | `runFullDiagnostics`, `showQuickPickMenu`, `checkAntigravityIdeVersion`, `checkColdStartRunningAgy` |
 | `src/early-bind.ts` | 580 | 0-`await` synchronous `net.createServer().listen()` + `SCM_RIGHTS` FD handover to detached daemon, sanitized worker env | `ensureRemoteDaemon`, `probeDaemonSocket`, `DEFAULT_MAX_EARLY_SOCKETS`, `ParentToWorkerTakeoverMessage`, `WorkerToParentTakeoverMessage` |
 | `src/panel.ts` | 367 | Control Panel webview host controller (externalized from `extension.js` for lazy load), CSP nonce & host message dispatch | `createTetherPanel`, `PanelHostBridge`, `PanelStatePayload`, `RemoteSettingsUpdate`, `TetherPanelController` |
@@ -95,7 +95,7 @@ On-demand module and cross-boundary contract index for Antigravity Tether (`v0.4
 | `antigravityTether.toggleRoutingMode` | `remote` | Menu / Palette | none → toggles `auto` ↔ `domain` |
 | `antigravityTether.runDiagnostics` | `remote` | Menu / Panel | none → runs `FullDiagnosticsReport` (combines local probe + remote daemon checks) |
 | `antigravityTether.reconnect` | `remote` | Menu / Panel | none → forces reverse tunnel reconnect |
-| `antigravityTether.disableAndCleanup` | `remote` | Menu / Panel | none → restores Machine settings & requests sole-window daemon shutdown |
+| `antigravityTether.disableAndCleanup` | `remote` | Menu / Panel | none → restores Machine settings, disconnects tunnel & sends unconditional `"user-disabled"` daemon shutdown (syncing sibling windows to disabled) |
 | `antigravityTether.resolveProxyScopeConflict` | `remote` | Banner / Panel | none → sets `http.useLocalProxyConfiguration = false` & resumes |
 | `antigravityTether.showRemoteLogs` | `remote` | Menu / Panel | none → opens remote output channel / daemon log |
 | `antigravityTether.openSettings` | `remote` | Menu / Panel | optional `query?: string` → opens VS Code Settings UI |
@@ -185,8 +185,8 @@ All 13 domain-focused `tests/*.test.ts` suites run via `node --test --test-timeo
 | `tests/proxy-upstream.test.ts` | No | No | HTTP/SOCKS5/direct upstream routing, reconnect backoff, `localProxyUnreachable` detection |
 | `tests/proc-routing.test.ts` | No | No | Linux `/proc` classification, hot switching, domain fallback, `DaemonLogger` basics |
 | `tests/lifecycle-ha.test.ts` | No | No | 0-await early bind, `SCM_RIGHTS` FD handover, Boot Hold Queue, HA failover, idle auto-exit, HTTP/1.1 keep-alive |
-| `tests/direct-mode.test.ts` | No | No | Direct/TUN outbound mode UI & local/remote extension integration |
-| `tests/vscode-compat.test.ts` | No | No | VS Code (`google.google-antigravity`) host detection, `http.useLocalProxyConfiguration` conflict fuse & resolution, worker env sanitization, updater routing, local status bar |
+| `tests/direct-mode.test.ts` | **Yes** | **Yes** | Direct/TUN outbound mode UI (`panel.js`, local/remote `extension.js`) & extension integration |
+| `tests/vscode-compat.test.ts` | **Yes** | **Yes** | VS Code (`google.google-antigravity`) host detection, `http.useLocalProxyConfiguration` conflict fuse & resolution, worker env sanitization, updater routing, local status bar |
 | `tests/http-worker-hardening.test.ts` | **Yes** | No | Bundled `local-tunnel-worker.js` CONNECT failure matrix, HTTP header/Keep-Alive 408 timeouts, SOCKS5 header-chunking & Host rewriting |
 | `tests/daemon-security-and-logging.test.ts` | No | No | `0700`/`0600` runtime dir & UDS identity boundaries, bounded daemon shutdown, atomic sole-window `SHUTDOWN` barrier, boot-time semver upgrade step-aside, `/proc` cooldown refresh, slow-IO FIFO & oversized-entry `DaemonLogger` |
 | `tests/panel-webview.test.ts` | **Yes** | No | Real rendered `packages/remote/dist/panel.js` webview script VM execution, in-flight edit preservation across `saveResult` & state refresh |

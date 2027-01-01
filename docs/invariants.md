@@ -50,8 +50,10 @@ High-signal behavioral invariants, exact constants, and failure-mode guarantees 
   2. Snapshots `WrittenSettingSnapshot` (`{ key, existed, globalValue, writtenGlobalValue }`) for the 5 remote keys (`remoteProxyPort`, `tunnelPort`, `remoteIdleTimeoutMinutes`, `bootQueueTimeoutMs`, `autoConfigureHttpProxy`).
   3. On failure, rolls back Global scope only when current value still matches `writtenGlobalValue` (ownership check).
   4. Records any key whose rollback failed in `failedRollbackKeys` and calls `reconcileSurvivingNonPortSettings(gen, failedRollbackKeys)` so unrelated non-port edits remain applied while active ports stay consistent.
-- **`user-disabled` sibling guard**:
-  - Calling `disableAndCleanup()` in one window disconnects only that window's tunnel reference and sends sole-window `SHUTDOWN`; connected sibling windows keep operating without disruption.
+- **Host-wide `disableAndCleanup()` vs Standby window close (`user-disabled` sibling guard)**:
+  - Active disable (`disableAndCleanup()`) is intentionally host-wide: it restores Machine settings, disconnects the tunnel, and sends an **unconditional** `SHUTDOWN` (`reason: "user-disabled"`) inside `finally` (even if settings restore throws).
+  - Sibling windows receiving `SHUTTING_DOWN` (`reason: "user-disabled"`) immediately set `disabled = true`, bump `lifecycleGeneration`, clear their active session, and **never** auto-respawn the daemon.
+  - By contrast, merely closing or disconnecting a Standby window does **not** shut down the shared daemon; remaining windows keep operating uninterrupted.
 - **Listener-leak stability**: Repeated reconnect/conflict/shutdown cycles must cleanly detach socket/event listeners (regression-tested to 100x cycles).
 
 ---
@@ -141,7 +143,9 @@ High-signal behavioral invariants, exact constants, and failure-mode guarantees 
 - **Bounded retry & `remote.tunnel.closeInline` release**:
   - `establishReverseTunnel()` retries with delays `[500, 1_500, 3_000] ms`.
   - Stale IDE forwards are released by clearing `tunnelViewMultiSelection` then invoking `remote.tunnel.closeInline` with explicit payload `{ tunnelType: "Forwarded", remoteHost, remotePort: tunnelPort, source: { source: 0, description: "" } }` for both `"127.0.0.1"` and `"localhost"`.
-  - After failover, the new leader passes `releaseStaleForwardFirst: true`.
+  - Failover stale-forward release depends on reason:
+    - `leader-disconnected-failover`: newly promoted Leader passes `releaseStaleForwardFirst: true` (releases stale forward before `asExternalUri`), and remaining Standbys call `releaseIdeTunnelForward(..., "standby-failover-release")` to drop their refcount on the departed Leader's tunnel.
+    - `tunnel-lost-failover`: newly promoted Leader passes `releaseStaleForwardFirst: false` (releases only on non-fatal retry), while remaining Standbys still call `releaseIdeTunnelForward(..., "standby-failover-release")`.
 - **Fatal vs transient tunnel errors**:
   - `INVALID_AUTH_TOKEN` / `AUTH_ERR` produce `fatal: true` and halt worker reconnect loops (leader may request one fresh token if `allowAuthTokenRefresh === true`).
   - Transient errors produce `fatal: false` and retry with exponential backoff (`250 ms` base → `5_000 ms` max).

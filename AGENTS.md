@@ -34,24 +34,24 @@ This document captures the frozen architectural constraints, module boundaries, 
 
 ## 2. Progressive Disclosure & Task → Read First Routing
 
-Before opening large source files (`packages/remote/src/extension.ts`, `remote-proxy-worker.ts`, `panel.ts`, `packages/local/src/extension.ts`) or evaluating feasibility, read [docs/architecture-map.md](docs/architecture-map.md) (module/IPC/test index) and [docs/invariants.md](docs/invariants.md) (8 invariant domains) first.
+Before opening large source files (`packages/remote/src/extension.ts`, `remote-proxy-worker.ts`, `http-proxy.ts`, `proc-classifier.ts`) or evaluating feasibility, read [docs/architecture-map.md](docs/architecture-map.md) (module/IPC/test index) and [docs/invariants.md](docs/invariants.md) (8 invariant domains) first.
 
 | Change Area | Invariants | Primary Source File(s) | Domain Test(s) to Run |
 | --- | --- | --- | --- |
-| Machine settings, backup, conflict fuse | §1 | `packages/remote/src/extension.ts`, `packages/shared/src/domain.ts` | `remote-settings-ownership.test.ts`, `remote-settings-rollback.test.ts`, `vscode-compat.test.ts` |
-| Port reconfig, rollback, multi-window conflicts | §2 | `packages/remote/src/extension.ts`, `packages/remote/src/worker/remote-proxy-worker.ts` | `remote-port-conflicts.test.ts`, `remote-settings-rollback.test.ts`, `daemon-security-and-logging.test.ts` |
-| Early bind, `SCM_RIGHTS` handover, worker env | §3 | `packages/remote/src/early-bind.ts`, `packages/remote/src/worker/remote-proxy-worker.ts` | `lifecycle-ha.test.ts`, `vscode-compat.test.ts` |
-| Boot queue, `HELLO`, Leader/Standby, exit policy | §4 | `packages/remote/src/worker/remote-proxy-worker.ts`, `packages/remote/src/extension.ts` | `lifecycle-ha.test.ts`, `daemon-security-and-logging.test.ts`, `remote-tunnel-failover.test.ts` |
-| HTTP proxy bridge, routing, `/proc` classifier | §5 | `packages/remote/src/worker/http-proxy.ts`, `packages/remote/src/worker/proc-classifier.ts` | `proc-routing.test.ts`, `http-worker-hardening.test.ts`, `daemon-security-and-logging.test.ts` |
-| Tunnel auth, `asExternalUri`, upstream/direct | §6 | `packages/local/src/extension.ts`, `packages/local/src/worker/{local-tunnel-worker,upstream}.ts` | `proxy-upstream.test.ts`, `direct-mode.test.ts`, `http-worker-hardening.test.ts`, `remote-tunnel-failover.test.ts` |
-| UDS/dir permissions & rotating async logger | §7 | `packages/shared/src/runtime-security.ts`, `packages/remote/src/worker/logger.ts` | `daemon-security-and-logging.test.ts`, `proc-routing.test.ts` |
+| Machine settings, backup, conflict fuse | §1 | `packages/remote/src/{machine-settings,remote-config}.ts`, `packages/shared/src/domain.ts` | `remote-settings-ownership.test.ts`, `remote-settings-rollback.test.ts`, `vscode-compat.test.ts` |
+| Port reconfig, rollback, multi-window conflicts | §2 | `packages/remote/src/{config-coordinator,machine-settings}.ts`, `packages/remote/src/worker/{remote-proxy-worker,uds-protocol-handler,window-registry}.ts` | `remote-port-conflicts.test.ts`, `remote-settings-rollback.test.ts`, `daemon-security-and-logging.test.ts` |
+| Early bind, `SCM_RIGHTS` handover, worker env | §3 | `packages/remote/src/early-bind.ts`, `packages/remote/src/worker/{remote-proxy-worker,daemon-listeners}.ts` | `lifecycle-ha.test.ts`, `vscode-compat.test.ts` |
+| Boot queue, `HELLO`, Leader/Standby, exit policy | §4 | `packages/remote/src/worker/{boot-queue,window-registry,uds-protocol-handler,remote-proxy-worker}.ts`, `packages/remote/src/{daemon-client,extension}.ts` | `lifecycle-ha.test.ts`, `daemon-security-and-logging.test.ts`, `remote-tunnel-failover.test.ts` |
+| HTTP proxy bridge, routing, `/proc` classifier | §5 | `packages/remote/src/worker/{http-proxy,proc-classifier,traffic-stats}.ts` | `proc-routing.test.ts`, `http-worker-hardening.test.ts`, `daemon-security-and-logging.test.ts` |
+| Tunnel auth, `asExternalUri`, upstream/direct | §6 | `packages/remote/src/tunnel-connector.ts`, `packages/remote/src/worker/tunnel-manager.ts`, `packages/local/src/{worker-client,config}.ts`, `packages/local/src/worker/{local-tunnel-worker,upstream}.ts` | `proxy-upstream.test.ts`, `direct-mode.test.ts`, `http-worker-hardening.test.ts`, `remote-tunnel-failover.test.ts` |
+| UDS/dir permissions & rotating async logger | §7 | `packages/shared/src/runtime-security.ts`, `packages/remote/src/worker/{daemon-listeners,logger}.ts` | `daemon-security-and-logging.test.ts`, `proc-routing.test.ts` |
 | `ATTH` binary mux & NDJSON framing | §8 | `packages/shared/src/mux/*`, `packages/shared/src/ipc/protocol.ts` | `mux.test.ts` |
-| Control Panel webview & local status bar | §3 UI | `packages/remote/src/panel.ts`, `packages/local/src/{extension,panel}.ts` | `panel-webview.test.ts`, `direct-mode.test.ts`, `vscode-compat.test.ts` |
+| Control Panel webview, diagnostics & status bar | §3 UI | `packages/remote/src/{panel.ts,panel/*.ts,diagnostics.ts}`, `packages/local/src/{status-bar,panel,extension}.ts` | `panel-webview.test.ts`, `direct-mode.test.ts`, `vscode-compat.test.ts` |
 | Build, VSIX packaging, notices, release notes | §1/§6 | `scripts/{build,package-vsix,third-party-notices,release-notes}.mjs` | `node scripts/build.mjs && pnpm --config.verify-deps-before-run=false run package` |
 
 - `packages/shared` (`@antigravity-tether/shared`): mux, IPC, security, domain/CIDR (`net.BlockList`), URI, version, constants, i18n.
-- `packages/local` (`antigravity-tether-local`, `extensionKind: ["ui"]`): status bar, local panel, tunnel worker (`socks@2.8.11`).
-- `packages/remote` (`antigravity-tether-remote`, `extensionKind: ["workspace"]`): remote controller, `early-bind.ts`, panel, daemon/proxy/`/proc`/logger workers.
+- `packages/local` (`antigravity-tether-local`, `extensionKind: ["ui"]`): extension coordinator, `config.ts`, `status-bar.ts`, `worker-client.ts`, local panel, tunnel worker (`socks@2.8.11`).
+- `packages/remote` (`antigravity-tether-remote`, `extensionKind: ["workspace"]`): extension coordinator, `machine-settings.ts`, `config-coordinator.ts`, `daemon-client.ts`, `tunnel-connector.ts`, `diagnostics.ts`, `early-bind.ts`, `panel/` webview modules, daemon/worker modules.
 - `tests/`: 13 domain `*.test.ts` suites + `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, `structuredClone` state, manifest defaults).
 
 ---

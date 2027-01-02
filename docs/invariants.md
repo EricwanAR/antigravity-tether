@@ -95,7 +95,7 @@ High-signal behavioral invariants, exact constants, and failure-mode guarantees 
   - `TUNNEL_LOST` notifies windows so a healthy standby can promote and re-establish cleanly (tested in 3-window `tunnel-lost` and `leader-disconnected` scenarios).
 - **Semver upgrade step-aside**:
   - On `HELLO`, if both current and incoming semvers parse and `compareSemver(incomingVer, currentVer) > 0`, the older running daemon steps aside **before** mutating window registry, leader assignment, or config state.
-  - Because of this guard, any release updating `remote-proxy-worker.js` must bump all 4 `package.json` files (`root`, `shared`, `local`, `remote`).
+  - Because of this guard, any release updating `remote-proxy-worker.js` must bump all 5 `package.json` files (`root`, `shared`, `local`, `remote`, `pack`).
 - **Inode-checked UDS unlink**:
   - Before calling `udsServer.close()` or unlinking `socketPath` during shutdown, verify `lstatSync(socketPath).ino` matches the inode this daemon created; never clobber a newer daemon's socket.
 - **Exit & unauthenticated tunnel bounds**:

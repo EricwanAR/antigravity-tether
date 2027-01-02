@@ -8,7 +8,7 @@ This document captures the frozen architectural constraints, module boundaries, 
 
 1. **Pure TypeScript / Node.js, zero native binaries**:
    - Never introduce `.node` addons, Go/C++ binaries, `mgraftcp`, or `libdnsredir.so`.
-   - Zero external runtime dependencies in packaged VSIX archives (`node_modules/` MUST NOT exist inside either `.vsix`). Pure-JS npm libraries bundled inline by `esbuild` are permitted (currently `socks@2.8.11` + transitive MIT libs inside `packages/local/dist/local-tunnel-worker.js`), and `scripts/third-party-notices.mjs` MUST auto-generate and byte-verify `extension/THIRD_PARTY_NOTICES.txt` from the `esbuild` metafile.
+   - Zero external runtime dependencies in packaged VSIX archives (`node_modules/` MUST NOT exist inside any `.vsix`). Pure-JS npm libraries bundled inline by `esbuild` are permitted (currently `socks@2.8.11` + transitive MIT libs inside `packages/local/dist/local-tunnel-worker.js`), and `scripts/third-party-notices.mjs` MUST auto-generate and byte-verify `extension/THIRD_PARTY_NOTICES.txt` from the `esbuild` metafile.
 2. **Never modify `~/.ssh/config` or tamper with `agy`**:
    - Never write `Include`, `RemoteForward`, or `ControlMaster` into `~/.ssh/config`.
    - Never modify `~/.gemini/bin/agy`, `agy.version.json`, or inject `LD_PRELOAD` / `ptrace`.
@@ -47,12 +47,13 @@ Before opening large source files (`packages/remote/src/extension.ts`, `remote-p
 | UDS/dir permissions & rotating async logger | §7 | `packages/shared/src/runtime-security.ts`, `packages/remote/src/worker/{daemon-listeners,logger}.ts` | `daemon-security-and-logging.test.ts`, `proc-routing.test.ts` |
 | `ATTH` binary mux & NDJSON framing | §8 | `packages/shared/src/mux/*`, `packages/shared/src/ipc/protocol.ts` | `mux.test.ts` |
 | Control Panel webview, diagnostics & status bar | §3 UI | `packages/remote/src/{panel.ts,panel/*.ts,diagnostics.ts}`, `packages/local/src/{status-bar,panel,extension}.ts` | `panel-webview.test.ts`, `direct-mode.test.ts`, `vscode-compat.test.ts` |
-| Build, VSIX packaging, notices, release notes | §1/§6 | `scripts/{build,package-vsix,third-party-notices,release-notes}.mjs` | `node scripts/build.mjs && pnpm --config.verify-deps-before-run=false run package` |
+| Build, VSIX packaging, marketplace README, notices, release notes | §1/§6 | `scripts/{build,package-vsix,marketplace-readme,third-party-notices,release-notes}.mjs` | `node --test tests/marketplace-packaging.test.ts && pnpm --config.verify-deps-before-run=false run package` |
 
 - `packages/shared` (`@antigravity-tether/shared`): mux, IPC, security, domain/CIDR (`net.BlockList`), URI, version, constants, i18n.
 - `packages/local` (`antigravity-tether-local`, `extensionKind: ["ui"]`): extension coordinator, `config.ts`, `status-bar.ts`, `worker-client.ts`, local panel, tunnel worker (`socks@2.8.11`).
 - `packages/remote` (`antigravity-tether-remote`, `extensionKind: ["workspace"]`): extension coordinator, `machine-settings.ts`, `config-coordinator.ts`, `daemon-client.ts`, `tunnel-connector.ts`, `diagnostics.ts`, `early-bind.ts`, `panel/` webview modules, daemon/worker modules.
-- `tests/`: 13 domain `*.test.ts` suites + `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, `structuredClone` state, manifest defaults).
+- `packages/pack` (`antigravity-tether`, `categories: ["Extension Packs"]`): pure declarative Extension Pack bundling `ericwanar.antigravity-tether-local` and `ericwanar.antigravity-tether-remote`.
+- `tests/`: 14 domain `*.test.ts` suites + `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, `structuredClone` state, manifest defaults).
 
 ---
 
@@ -71,7 +72,7 @@ Before opening large source files (`packages/remote/src/extension.ts`, `remote-p
 - **Triage review findings pragmatically**:
   - Block/fix immediately: repeatable crashes on normal network faults, security boundary regressions, multi-window disruption, or permanent user config corruption.
   - Accept or defer: multi-fault simultaneous races inside millisecond `await` gaps whose remediation adds more state complexity than real-world risk.
-- **Release versioning reminder**: When shipping changes to `remote-proxy-worker.js` intended to replace an already-installed running daemon, always bump the semver across all four `package.json` files (`root`, `shared`, `local`, `remote`) so running daemons step aside cleanly on newer `HELLO`.
+- **Release versioning reminder**: When shipping changes to `remote-proxy-worker.js` intended to replace an already-installed running daemon, always bump the semver across all five `package.json` files (`root`, `shared`, `local`, `remote`, `pack`) so running daemons step aside cleanly on newer `HELLO`.
 - **Changelog & Release Notes hygiene**: `CHANGELOG.md` and GitHub Release notes MUST only list user-facing code/feature changes, behavioral improvements, and bug fixes. Never include non-code or internal maintenance items (such as documentation/README edits, CI/workflow updates, test-only changes, or repo chores).
 
 ---

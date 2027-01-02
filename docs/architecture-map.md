@@ -69,9 +69,10 @@ On-demand module and cross-boundary contract index for Antigravity Tether (`v0.4
 | Path | Lines | Responsibility | Key Entry Symbols |
 | --- | ---: | --- | --- |
 | `scripts/build.mjs` | 211 | `esbuild` CJS bundler (`node20`), defines `__ANTIGRAVITY_TETHER_VERSION__`, rejects `.node` addons & `vscode` in workers | `buildAll`, `ROOT_DIR` |
-| `scripts/package-vsix.mjs` | 436 | Packages dual VSIX via `vsce --no-dependencies --allow-star-activation` and runs L4 pure-JS ZIP verifier | `packageAll` |
+| `scripts/package-vsix.mjs` | 542 | Packages all 3 VSIXs (`local`, `remote`, `pack`) via `vsce --no-dependencies` and runs L4 pure-JS ZIP verifier (bundles, icon, README, CHANGELOG, notices, `extensionPack`) | `packageAll` |
+| `scripts/marketplace-readme.mjs` | 363 | Renders concise store-neutral English marketplace READMEs from `README.en.md` (single external banner, absolute links, stripped `<details>`/`mermaid`/Common Settings) and validates output | `renderMarketplaceReadme`, `validateMarketplaceReadme`, `getExpectedBannerUrl` |
 | `scripts/third-party-notices.mjs` | 129 | Extracts bundled `node_modules` licenses from `esbuild` metafile and renders deterministic `THIRD_PARTY_NOTICES.txt` | `collectThirdPartyPackages`, `renderThirdPartyNotices` |
-| `scripts/release-notes.mjs` | 302 | Verifies 4 `package.json` versions match git tag; extracts `CHANGELOG.md` section (or Conventional Commits fallback) | `verifyPackageVersions`, `extractChangelogSection`, `generateReleaseNotes` |
+| `scripts/release-notes.mjs` | 303 | Verifies all 5 `package.json` versions (`root`, `shared`, `local`, `remote`, `pack`) match git tag; extracts `CHANGELOG.md` section (or Conventional Commits fallback) | `verifyPackageVersions`, `extractChangelogSection`, `generateReleaseNotes` |
 
 ---
 
@@ -168,16 +169,16 @@ On-demand module and cross-boundary contract index for Antigravity Tether (`v0.4
 | `remote` | `src/worker/remote-proxy-worker.ts` | `dist/remote-proxy-worker.js` | `[]` | **No** |
 
 **Build & VSIX L4 Verification Gates (`scripts/package-vsix.mjs`):**
-1. Rejects any `.node` input, import, or emitted file in `dist/` and inside either `.vsix`.
+1. Rejects any `.node` input, import, or emitted file in `dist/` and inside any `.vsix`.
 2. Rejects any `vscode` import or bundled `node_modules/vscode` inside standalone worker bundles.
-3. Pure-JS ZIP parser asserts: `extension/LICENSE(.txt)` contains `EricwanAR`; `extension/package.json` matches disk name/version; all 3 `dist/*.js` bundles and `assets/icon.png` match disk byte-for-byte; zero `node_modules/` entries; archive size `< 1 MB`.
+3. Pure-JS ZIP parser asserts across all 3 VSIXs (`local`, `remote`, `pack`): `extension/LICENSE(.txt)` contains `EricwanAR`; `extension/package.json` matches disk name/version (and `extensionPack`/`Extension Packs` for `pack`); `extension/readme.md` matches rendered marketplace README byte-for-byte and passes `validateMarketplaceReadme()`; `extension/changelog.md` matches root `CHANGELOG.md`; `assets/icon.png` (and all 3 `dist/*.js` bundles for `local`/`remote`) match disk byte-for-byte; zero `node_modules/` entries; archive size `< 1 MB`.
 4. When third-party packages are bundled (currently `local` only), verifies `extension/THIRD_PARTY_NOTICES.txt` matches `renderThirdPartyNotices()` byte-for-byte and lists every `name@version`.
 
 ---
 
 ## 4. Test Suite Domain Map
 
-All 13 domain-focused `tests/*.test.ts` suites run via `node --test --test-timeout=30000 tests/*.test.ts`. Integration tests for `packages/remote/src/extension.ts` share the typed mock harness `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, `structuredClone` by-value state, manifest defaults).
+All 14 domain-focused `tests/*.test.ts` suites run via `node --test --test-timeout=30000 tests/*.test.ts`. Integration tests for `packages/remote/src/extension.ts` share the typed mock harness `tests/helpers/remote-ext-harness.ts` (per-instance panel binding, `structuredClone` by-value state, manifest defaults).
 
 | Test File | Requires `dist/`? | Harness? | Coverage Scope |
 | --- | :---: | :---: | --- |
@@ -194,3 +195,4 @@ All 13 domain-focused `tests/*.test.ts` suites run via `node --test --test-timeo
 | `tests/remote-settings-rollback.test.ts` | **Yes** | **Yes** | `http.noProxy` crash-recovery (`pendingWrite`), partial-rollback fault matrix, surviving non-port reconciliation, offline port retirement |
 | `tests/remote-port-conflicts.test.ts` | **Yes** | **Yes** | Multi-window port-switch protection preserving real `MuxStream`, `WELCOME` port conflict zero-pollution & self-recovery, uncertain-shutdown & 100x listener-leak stability |
 | `tests/remote-tunnel-failover.test.ts` | **Yes** | **Yes** | Multi-window Leader/Standby lifecycle, `asExternalUri` single-execution, `closeInline` port release, 3-window `tunnel-lost` & `leader-disconnected` failover |
+| `tests/marketplace-packaging.test.ts` | No | No | Marketplace README rendering/stripping/link-rewriting & validation across `pack`/`local`/`remote`, plus 5-package `verifyPackageVersions` checks |

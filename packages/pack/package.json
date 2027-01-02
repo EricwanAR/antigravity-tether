@@ -1,0 +1,39 @@
+{
+  "name": "antigravity-tether",
+  "displayName": "Antigravity Tether",
+  "description": "%description%",
+  "publisher": "ericwanar",
+  "version": "0.4.0",
+  "license": "MIT",
+  "author": "EricwanAR",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#0d0d0d",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EricwanAR/antigravity-tether"
+  },
+  "homepage": "https://github.com/EricwanAR/antigravity-tether#readme",
+  "bugs": {
+    "url": "https://github.com/EricwanAR/antigravity-tether/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "remote-ssh",
+    "proxy",
+    "tunnel",
+    "socks5"
+  ],
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Extension Packs"
+  ],
+  "extensionPack": [
+    "ericwanar.antigravity-tether-local",
+    "ericwanar.antigravity-tether-remote"
+  ]
+}

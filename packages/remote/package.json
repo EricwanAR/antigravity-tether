@@ -15,6 +15,17 @@
     "type": "git",
     "url": "https://github.com/EricwanAR/antigravity-tether"
   },
+  "homepage": "https://github.com/EricwanAR/antigravity-tether#readme",
+  "bugs": {
+    "url": "https://github.com/EricwanAR/antigravity-tether/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "remote-ssh",
+    "proxy",
+    "tunnel",
+    "socks5"
+  ],
   "engines": {
     "vscode": "^1.96.0"
   },

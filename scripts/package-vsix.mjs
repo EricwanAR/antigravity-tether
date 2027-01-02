@@ -11,10 +11,18 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inflateRawSync } from "node:zlib";
 import { buildAll, ROOT_DIR } from "./build.mjs";
+import {
+  renderMarketplaceReadme,
+  validateMarketplaceReadme,
+} from "./marketplace-readme.mjs";
 import { renderThirdPartyNotices } from "./third-party-notices.mjs";
 
 const DIST_DIR = join(ROOT_DIR, "dist");
 const MAX_VSIX_BYTES = 1024 * 1024; // 1 MB
+const EXPECTED_PACK_EXTENSIONS = [
+  "ericwanar.antigravity-tether-local",
+  "ericwanar.antigravity-tether-remote",
+];
 
 const VSIX_TARGETS = [
   {
@@ -22,12 +30,24 @@ const VSIX_TARGETS = [
     pkgDir: join(ROOT_DIR, "packages", "local"),
     vsixPrefix: "antigravity-tether-local",
     requiredWorker: "extension/dist/local-tunnel-worker.js",
+    allowStarActivation: true,
+    isPack: false,
   },
   {
     name: "remote",
     pkgDir: join(ROOT_DIR, "packages", "remote"),
     vsixPrefix: "antigravity-tether-remote",
     requiredWorker: "extension/dist/remote-proxy-worker.js",
+    allowStarActivation: true,
+    isPack: false,
+  },
+  {
+    name: "pack",
+    pkgDir: join(ROOT_DIR, "packages", "pack"),
+    vsixPrefix: "antigravity-tether",
+    requiredWorker: null,
+    allowStarActivation: false,
+    isPack: true,
   },
 ];
 
@@ -128,11 +148,13 @@ function parseZipEntries(buffer) {
 
 function validateVsix(
   vsixPath,
-  pkgDir,
-  requiredWorker,
+  target,
   thirdPartyPackages,
   expectedNoticesText,
+  expectedReadmeText,
+  expectedChangelogBuffer,
 ) {
+  const { pkgDir, requiredWorker, isPack, name: targetName } = target;
   const relPath = relative(ROOT_DIR, vsixPath);
   const archive = readFileSync(vsixPath);
   const entries = parseZipEntries(archive);
@@ -188,6 +210,26 @@ function validateVsix(
             `extension/package.json version mismatch: VSIX has '${parsed.version}', disk has '${diskPkgJson.version}'`,
           );
         }
+        if (isPack) {
+          if (
+            !Array.isArray(parsed.categories) ||
+            !parsed.categories.includes("Extension Packs")
+          ) {
+            errors.push(
+              "extension/package.json categories must include 'Extension Packs' for pack target",
+            );
+          }
+          const packList = parsed.extensionPack;
+          const packMatches =
+            Array.isArray(packList) &&
+            packList.length === EXPECTED_PACK_EXTENSIONS.length &&
+            EXPECTED_PACK_EXTENSIONS.every((id, idx) => packList[idx] === id);
+          if (!packMatches) {
+            errors.push(
+              `extension/package.json extensionPack mismatch: got ${JSON.stringify(packList)}, expected ${JSON.stringify(EXPECTED_PACK_EXTENSIONS)}`,
+            );
+          }
+        }
       } catch (err) {
         errors.push(
           `Failed to parse extension/package.json: ${err instanceof Error ? err.message : String(err)}`,
@@ -197,12 +239,16 @@ function validateVsix(
   }
 
   // 3. Required compiled bundles & extension icon exist, inflate cleanly, and match disk bytes
-  for (const requiredFile of [
-    "extension/dist/extension.js",
-    "extension/dist/panel.js",
-    requiredWorker,
-    "extension/assets/icon.png",
-  ]) {
+  const requiredDiskFiles = isPack
+    ? ["extension/assets/icon.png"]
+    : [
+        "extension/dist/extension.js",
+        "extension/dist/panel.js",
+        requiredWorker,
+        "extension/assets/icon.png",
+      ];
+
+  for (const requiredFile of requiredDiskFiles) {
     const bundleEntry = byName.get(requiredFile);
     if (!bundleEntry) {
       errors.push(`Missing required bundle: ${requiredFile}`);
@@ -236,7 +282,58 @@ function validateVsix(
     }
   }
 
-  // 4. Zero extension/node_modules/ entries
+  // 4. extension/README.md (or vsce-normalized extension/readme.md) matches rendered marketplace README and passes validation
+  const readmeEntry =
+    byName.get("extension/README.md") ?? byName.get("extension/readme.md");
+  if (!readmeEntry) {
+    errors.push("Missing required file: extension/README.md (or extension/readme.md)");
+  } else {
+    const inflatedReadme = readmeEntry.readBuffer();
+    const expectedReadmeBuf = Buffer.from(expectedReadmeText, "utf8");
+    if (
+      inflatedReadme.length !== readmeEntry.uncompressedSize ||
+      inflatedReadme.length === 0
+    ) {
+      errors.push(
+        `${readmeEntry.name} inflated size mismatch: got ${inflatedReadme.length} B, expected ${readmeEntry.uncompressedSize} B`,
+      );
+    } else if (!inflatedReadme.equals(expectedReadmeBuf)) {
+      errors.push(
+        `${readmeEntry.name} bytes do not match rendered marketplace README (VSIX ${inflatedReadme.length} B vs expected ${expectedReadmeBuf.length} B)`,
+      );
+    } else {
+      const readmeValidationErrors = validateMarketplaceReadme(
+        inflatedReadme.toString("utf8"),
+        { target: targetName },
+      );
+      for (const validationError of readmeValidationErrors) {
+        errors.push(`${readmeEntry.name} validation failed: ${validationError}`);
+      }
+    }
+  }
+
+  // 5. extension/CHANGELOG.md (or vsce-normalized extension/changelog.md) exists and matches root CHANGELOG.md bytes
+  const changelogEntry =
+    byName.get("extension/CHANGELOG.md") ?? byName.get("extension/changelog.md");
+  if (!changelogEntry) {
+    errors.push("Missing required file: extension/CHANGELOG.md (or extension/changelog.md)");
+  } else {
+    const inflatedChangelog = changelogEntry.readBuffer();
+    if (
+      inflatedChangelog.length !== changelogEntry.uncompressedSize ||
+      inflatedChangelog.length === 0
+    ) {
+      errors.push(
+        `${changelogEntry.name} inflated size mismatch: got ${inflatedChangelog.length} B, expected ${changelogEntry.uncompressedSize} B`,
+      );
+    } else if (!inflatedChangelog.equals(expectedChangelogBuffer)) {
+      errors.push(
+        `${changelogEntry.name} bytes do not match root CHANGELOG.md (VSIX ${inflatedChangelog.length} B vs root ${expectedChangelogBuffer.length} B)`,
+      );
+    }
+  }
+
+  // 6. Zero extension/node_modules/ entries
   const nodeModulesEntries = entries
     .map((e) => e.name)
     .filter(
@@ -250,7 +347,7 @@ function validateVsix(
     );
   }
 
-  // 5. Zero .node / native binaries
+  // 7. Zero .node / native binaries
   const nativeEntries = entries
     .map((e) => e.name)
     .filter((name) => name.toLowerCase().endsWith(".node"));
@@ -258,14 +355,14 @@ function validateVsix(
     errors.push(`Native .node binary found in VSIX: ${nativeEntries.join(", ")}`);
   }
 
-  // 6. Archive size < 1 MB
+  // 8. Archive size < 1 MB
   if (archive.length >= MAX_VSIX_BYTES) {
     errors.push(
       `VSIX archive exceeds 1 MB limit: ${formatBytes(archive.length)} >= ${formatBytes(MAX_VSIX_BYTES)}`,
     );
   }
 
-  // 7. Third-party notices present and byte-exact when third-party packages are bundled
+  // 9. Third-party notices present and byte-exact when third-party packages are bundled
   if (thirdPartyPackages.length > 0) {
     const noticesEntry = byName.get("extension/THIRD_PARTY_NOTICES.txt");
     if (!noticesEntry) {
@@ -321,10 +418,28 @@ function packageOne(target, vsceBin, thirdPartyPackages) {
 
   const outputPath = join(DIST_DIR, `${target.vsixPrefix}-${version}.vsix`);
   const rootLicensePath = join(ROOT_DIR, "LICENSE");
-  const rootReadmePath = join(ROOT_DIR, "README.md");
+  const rootReadmeEnPath = join(ROOT_DIR, "README.en.md");
+  const rootChangelogPath = join(ROOT_DIR, "CHANGELOG.md");
   const pkgLicensePath = join(target.pkgDir, "LICENSE");
   const pkgReadmePath = join(target.pkgDir, "README.md");
+  const pkgChangelogPath = join(target.pkgDir, "CHANGELOG.md");
   const pkgNoticesPath = join(target.pkgDir, "THIRD_PARTY_NOTICES.txt");
+
+  if (!existsSync(rootLicensePath)) {
+    throw new Error("Root LICENSE file is missing");
+  }
+  if (!existsSync(rootReadmeEnPath)) {
+    throw new Error("Root README.en.md file is missing");
+  }
+  if (!existsSync(rootChangelogPath)) {
+    throw new Error("Root CHANGELOG.md file is missing");
+  }
+
+  const expectedReadmeText = renderMarketplaceReadme({
+    sourceMarkdown: readFileSync(rootReadmeEnPath, "utf8"),
+    target: target.name,
+  });
+  const expectedChangelogBuffer = readFileSync(rootChangelogPath);
   const expectedNoticesText =
     thirdPartyPackages.length > 0
       ? renderThirdPartyNotices(thirdPartyPackages)
@@ -334,23 +449,17 @@ function packageOne(target, vsceBin, thirdPartyPackages) {
 
   try {
     if (!existsSync(pkgLicensePath)) {
-      if (!existsSync(rootLicensePath)) {
-        throw new Error("Root LICENSE file is missing");
-      }
       copyFileSync(rootLicensePath, pkgLicensePath);
       tempFiles.push(pkgLicensePath);
     }
 
+    if (!existsSync(pkgChangelogPath)) {
+      copyFileSync(rootChangelogPath, pkgChangelogPath);
+      tempFiles.push(pkgChangelogPath);
+    }
+
     if (!existsSync(pkgReadmePath)) {
-      if (existsSync(rootReadmePath)) {
-        copyFileSync(rootReadmePath, pkgReadmePath);
-      } else {
-        writeFileSync(
-          pkgReadmePath,
-          `# ${pkgJson.displayName ?? target.vsixPrefix}\n\n${pkgJson.description ?? "Antigravity Tether extension."}\n`,
-          "utf8",
-        );
-      }
+      writeFileSync(pkgReadmePath, expectedReadmeText, "utf8");
       tempFiles.push(pkgReadmePath);
     }
 
@@ -363,26 +472,22 @@ function packageOne(target, vsceBin, thirdPartyPackages) {
       `\n[package] Packaging packages/${target.name} -> ${relative(ROOT_DIR, outputPath)}`,
     );
 
-    const res = spawnSync(
-      vsceBin,
-      [
-        "package",
-        "--no-dependencies",
-        "--allow-star-activation",
-        "--out",
-        outputPath,
-      ],
-      {
-        cwd: target.pkgDir,
-        stdio: ["ignore", "inherit", "inherit"],
-        env: {
-          ...process.env,
-          CI: "true",
-          VSCE_NO_COLOR: "1",
-        },
-        shell: process.platform === "win32",
+    const vsceArgs = ["package", "--no-dependencies"];
+    if (target.allowStarActivation) {
+      vsceArgs.push("--allow-star-activation");
+    }
+    vsceArgs.push("--out", outputPath);
+
+    const res = spawnSync(vsceBin, vsceArgs, {
+      cwd: target.pkgDir,
+      stdio: ["ignore", "inherit", "inherit"],
+      env: {
+        ...process.env,
+        CI: "true",
+        VSCE_NO_COLOR: "1",
       },
-    );
+      shell: process.platform === "win32",
+    });
 
     if (res.error) {
       throw res.error;
@@ -398,10 +503,11 @@ function packageOne(target, vsceBin, thirdPartyPackages) {
 
   validateVsix(
     outputPath,
-    target.pkgDir,
-    target.requiredWorker,
+    target,
     thirdPartyPackages,
     expectedNoticesText,
+    expectedReadmeText,
+    expectedChangelogBuffer,
   );
   return outputPath;
 }

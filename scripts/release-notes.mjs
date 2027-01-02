@@ -12,6 +12,7 @@ const VERSIONED_PACKAGES = [
   "packages/shared/package.json",
   "packages/local/package.json",
   "packages/remote/package.json",
+  "packages/pack/package.json",
 ];
 
 function escapeRegExp(value) {
@@ -268,8 +269,8 @@ function main() {
     const version = verifyPackageVersions(options.verifyTag || null);
     console.log(
       options.verifyTag
-        ? `[release-notes] Verified tag ${options.verifyTag} matches all 4 package.json files (v${version}).`
-        : `[release-notes] Verified all 4 package.json files match (v${version}).`,
+        ? `[release-notes] Verified tag ${options.verifyTag} matches all ${VERSIONED_PACKAGES.length} package.json files (v${version}).`
+        : `[release-notes] Verified all ${VERSIONED_PACKAGES.length} package.json files match (v${version}).`,
     );
     if (!options.tag) {
       return;

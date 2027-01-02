@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - staging
     tags:
       - "v*"
   pull_request:
@@ -93,3 +94,132 @@ jobs:
           body_path: release-notes.md
           generate_release_notes: false
           files: dist/*.vsix
+
+  publish-vscode-local:
+    name: Publish Local to VS Marketplace
+    needs: [build-and-verify, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download VSIX artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: vsix-packages
+          path: dist
+
+      - name: Publish Local VSIX via OIDC
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VSIX_PATH="dist/antigravity-tether-local-${VERSION}.vsix"
+          test -f "$VSIX_PATH"
+          pnpm exec vsce publish --oidc --skip-duplicate --packagePath "$VSIX_PATH"
+
+  publish-vscode-remote:
+    name: Publish Remote to VS Marketplace
+    needs: [build-and-verify, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download VSIX artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: vsix-packages
+          path: dist
+
+      - name: Publish Remote VSIX via OIDC
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VSIX_PATH="dist/antigravity-tether-remote-${VERSION}.vsix"
+          test -f "$VSIX_PATH"
+          pnpm exec vsce publish --oidc --skip-duplicate --packagePath "$VSIX_PATH"
+
+  publish-vscode-pack:
+    name: Publish Extension Pack to VS Marketplace
+    needs: [publish-vscode-local, publish-vscode-remote]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download VSIX artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: vsix-packages
+          path: dist
+
+      - name: Publish Extension Pack VSIX via OIDC
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VSIX_PATH="dist/antigravity-tether-${VERSION}.vsix"
+          test -f "$VSIX_PATH"
+          for attempt in 1 2 3; do
+            if pnpm exec vsce publish --oidc --skip-duplicate --packagePath "$VSIX_PATH"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Publish attempt ${attempt} failed; waiting 30s for Marketplace indexing before retry..."
+              sleep 30
+            fi
+          done
+          exit 1

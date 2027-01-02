@@ -32,23 +32,24 @@
 
 > **前置条件**：Antigravity IDE `>= 2.6.0`（或 VS Code Remote-SSH + `Google Antigravity` / `google.google-antigravity` 扩展），本机已运行可用的 HTTP / SOCKS5 代理（默认 `127.0.0.1:7890`），或本机处于 TUN 代理 / VPN / 可直连 Google 与 Antigravity 的网络环境（可在面板中切换为 `直连 / TUN` 模式）。
 
-### 1. 获取安装包
+### 通过扩展市场安装 Extension Pack（推荐）
 
-从 [GitHub Releases](../../releases) 下载对应版本的两个 `.vsix` 包：
+在 **Extensions（扩展）** 面板中搜索 **`Antigravity Tether`**（`ericwanar.antigravity-tether`，已上线 VS Code Marketplace，Open VSX 即将同步）并安装扩展包：
+
+- **在 Remote-SSH 远程窗口中安装**：一键自动同时安装 **`Antigravity Tether (Local)`**（本机端）与 **`Antigravity Tether (Remote)`**（远端）。
+- **若先在本地窗口安装了扩展包**：连接到 Remote-SSH 远程主机后，在扩展面板中找到 **`Antigravity Tether`** 并点击 **Install in SSH** 即可。
+
+### 离线 VSIX 手动安装
+
+从 [GitHub Releases](../../releases) 下载对应版本的两个 `.vsix` 包并保存在**本机**，无需手动上传到远程服务器：
 
 - `antigravity-tether-local-<version>.vsix` — 安装在**本地 IDE**
 - `antigravity-tether-remote-<version>.vsix` — 安装在**远程 SSH 主机**
 
-> Open VSX 扩展包（Extension Pack 一键安装）正在规划中，当前推荐使用离线双 `.vsix` 安装。
-
-### 2. 分别安装到本机与远端
-
-两份 `.vsix` 安装包都只需保存在**本机**，无需手动上传到远程服务器：
-
 1. 在本地窗口打开 **Extensions** 面板 → 点击右上角 `...` → **Install from VSIX...**，选择 `antigravity-tether-local-<version>.vsix`。
 2. 连接到 Remote-SSH 远程主机后，再次打开 **Extensions** 面板 → `...` → **Install from VSIX...**，在文件选择框中选择本机的 `antigravity-tether-remote-<version>.vsix`（如默认显示远程目录，点击 **Show Local** 切换回本机目录即可）。
 
-### 3. 开始使用
+### 开始使用
 
 - 若本机代理不是默认的 `http://127.0.0.1:7890`，或本机使用 TUN / VPN / 可直连外网，点击左下角 `Agy Tether:` 打开控制面板，在线切换为 HTTP / SOCKS5 或 `直连 / TUN` 模式即可。
 - 首次冷启动如果提示 `agy` 早于代理启动，按提示点一次 **Reload Window** 即可；后续重连该主机无需再重载。
@@ -143,7 +144,7 @@ flowchart LR
 <details>
 <summary><strong>日志与常见问题排查</strong></summary>
 
-- **查看日志**：在 Output 面板分别查看 `Antigravity Tether (Remote)` 与 `Antigravity Tether (Local)`；远端守护进程同时将轮转日志（单文件上限 2 MiB，权限 `0600`）写入当前用户独占的 `0700` 目录 `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`。
+- **查看日志**：在 Output 面板分别查看 `Antigravity Tether (Remote)` 与 `Antigravity Tether (Local)`；远端守护进程同时将轮转日志（单文件上限 2 MiB）写入 `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`。
 - **本地代理不可达**：点击控制面板「运行诊断」检查本机代理端口（默认 `7890`）与协议类型（HTTP / SOCKS5）；若本机使用 TUN / VPN 或本身可直连，可直接切换为 `直连 / TUN`（`direct`）模式。
 - **Docker 软链接 `.gemini` 或受限容器**：软链接挂载的 `~/.gemini` 会自动解析真实路径识别 `agy`；若容器启用了 `hidepid` 限制读取 `/proc`，守护进程会自动降级为域名模式并在面板标示。
 - **VS Code 代理作用域冲突与 `http.proxySupport`**：若远端窗口开启了 `http.useLocalProxyConfiguration` 且同时启用了 `autoConfigureHttpProxy`，写入 `http.proxy` 会覆盖本机 IDE 设置——此时扩展会自动安全暂停（状态栏与面板会提示冲突），并在控制面板与弹窗中提供一键关闭 `http.useLocalProxyConfiguration` 的按钮；此外，请勿将 `http.proxySupport` 设为 `"off"`，否则 VS Code 与 `google.google-antigravity` 不会继承代理设置（可在「运行诊断」中查看检查结果）。
@@ -153,7 +154,7 @@ flowchart LR
 <details>
 <summary><strong>本地开发与构建</strong></summary>
 
-需要 Node.js `>= 20` 与 `pnpm`（架构约束与维护规范见 [AGENTS.md](./AGENTS.md)）：
+需要 Node.js `>= 22` 与 `pnpm`（架构约束与维护规范见 [AGENTS.md](./AGENTS.md)）：
 
 ```bash
 pnpm install
@@ -161,7 +162,7 @@ pnpm run typecheck
 pnpm run lint
 pnpm run build
 pnpm run test
-pnpm run package   # 生成并校验双端 .vsix 至 dist/
+pnpm run package   # 生成并校验全部 3 个 .vsix 包（local、remote 与 Extension Pack）至 dist/
 ```
 
 </details>

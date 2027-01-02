@@ -32,23 +32,26 @@ When developing over Remote-SSH (using either Antigravity IDE or VS Code with th
 
 > **Prerequisites**: Antigravity IDE `>= 2.6.0` (or VS Code Remote-SSH with the `Google Antigravity` / `google.google-antigravity` extension), and either a running local HTTP / SOCKS5 proxy (default `127.0.0.1:7890`) or a local machine with TUN / VPN / direct access to Google and Antigravity services (switchable to `Direct / TUN` mode in the Control Panel).
 
-### 1. Download the VSIX packages
+### Marketplace Extension Pack (Recommended)
 
-Download both `.vsix` archives from [GitHub Releases](../../releases):
+Search for **`Antigravity Tether`** (`ericwanar.antigravity-tether`) in the **Extensions** view (available on VS Code Marketplace; Open VSX synced shortly) and install the Extension Pack:
+
+- **Installing in a Remote-SSH window**: Installs both **`Antigravity Tether (Local)`** and **`Antigravity Tether (Remote)`** automatically in one click.
+- **If installed in a local window first**: After connecting to your Remote-SSH host, find **`Antigravity Tether`** in the **Extensions** view and click **Install in SSH**.
+
+<!-- marketplace:omit-start -->
+### Offline VSIX Installation
+
+Download both `.vsix` archives from [GitHub Releases](../../releases) and keep them on your **local machine** — no manual `scp` to the remote host is needed:
 
 - `antigravity-tether-local-<version>.vsix` — install on your **local IDE**
 - `antigravity-tether-remote-<version>.vsix` — install on the **remote SSH host**
 
-> A single-click Open VSX Extension Pack is planned; offline dual-VSIX installation is currently recommended.
-
-### 2. Install on Local and Remote
-
-Keep both `.vsix` files on your **local machine** — no manual `scp` to the remote host is needed:
-
 1. In a local window, open the **Extensions** view → click `...` in the top-right → **Install from VSIX...** → select `antigravity-tether-local-<version>.vsix`.
 2. Connect to your Remote-SSH host, open **Extensions** → `...` → **Install from VSIX...**, and select your local `antigravity-tether-remote-<version>.vsix` (if the picker opens on the remote filesystem, click **Show Local** first).
+<!-- marketplace:omit-end -->
 
-### 3. Start using it
+### Start using it
 
 - If your local proxy is not at `http://127.0.0.1:7890`, or if your local machine uses TUN / VPN / direct internet access, click `Agy Tether:` in the bottom-left status bar to switch between `HTTP`, `SOCKS5`, and `Direct / TUN` inline.
 - On the very first cold start, if a notification mentions that `agy` started before the proxy was ready, click **Reload Window** once; subsequent connections to that host work without reloading.
@@ -143,7 +146,7 @@ All proxy data-plane traffic runs inside isolated Node.js worker subprocesses ov
 <details>
 <summary><strong>Logs & Troubleshooting</strong></summary>
 
-- **Logs**: Open `Antigravity Tether (Remote)` or `Antigravity Tether (Local)` in the Output panel. The remote daemon also writes rotating `0600` logs (2 MiB cap) inside a per-user `0700` directory at `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`.
+- **Logs**: Open `Antigravity Tether (Remote)` or `Antigravity Tether (Local)` in the Output panel. The remote daemon also writes rotating logs (2 MiB cap) to `/tmp/antigravity-tether-<uid>/daemon-<proxyPort>.log`.
 - **Local proxy unreachable**: Run **Diagnostics** from the Control Panel to verify your local proxy port (default `7890`) and protocol (`http` / `socks5`), or switch to `Direct / TUN` (`direct`) mode if your local machine uses TUN / VPN / direct access.
 - **Symlinked `.gemini` or restricted containers**: Symlinked `~/.gemini` mounts are resolved automatically via `realpath`. If `/proc` is restricted (e.g. `hidepid`), the daemon automatically falls back to Domain Mode and indicates this in the panel.
 - **VS Code proxy scope conflict & `http.proxySupport`**: If `http.useLocalProxyConfiguration` is `true` in a remote window while `autoConfigureHttpProxy` is enabled, writing `http.proxy` would overwrite your local IDE settings — Antigravity Tether safely pauses (showing the conflict in the status bar and Control Panel) and offers a one-click button to disable `http.useLocalProxyConfiguration`. Also avoid setting `http.proxySupport` to `"off"`, as that prevents VS Code and `google.google-antigravity` from propagating proxy settings (flagged by **Run Diagnostics**).
@@ -153,7 +156,7 @@ All proxy data-plane traffic runs inside isolated Node.js worker subprocesses ov
 <details>
 <summary><strong>Development & Packaging</strong></summary>
 
-Requires Node.js `>= 20` and `pnpm` (see [AGENTS.md](./AGENTS.md) for architectural constraints and contributor guidelines):
+Requires Node.js `>= 22` and `pnpm` (see [AGENTS.md](./AGENTS.md) for architectural constraints and contributor guidelines):
 
 ```bash
 pnpm install
@@ -161,7 +164,7 @@ pnpm run typecheck
 pnpm run lint
 pnpm run build
 pnpm run test
-pnpm run package   # Build & validate both .vsix packages into dist/
+pnpm run package   # Build & validate all 3 .vsix packages (local, remote, and Extension Pack) into dist/
 ```
 
 </details>

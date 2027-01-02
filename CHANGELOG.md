@@ -4,6 +4,24 @@ All notable changes to **Antigravity Tether** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-02
+
+### Highlights / 更新亮点
+
+- **One-Click Extension Pack (`ericwanar.antigravity-tether`)**:
+  - Introduced the **Antigravity Tether** Extension Pack bundling both `Antigravity Tether (Local)` and `Antigravity Tether (Remote)` so installing in a Remote-SSH window sets up both sides in one click.
+- **VS Code Marketplace & Open VSX Distribution**:
+  - Added official VS Code Marketplace release support along with Open VSX publishing support, including complete extension metadata (`homepage`, `bugs`, and search `keywords`) for easier discovery.
+  - Streamlined the marketplace listing with an embedded changelog directly in the extension details view.
+
+### 中文摘要
+
+- **新增一键安装扩展包（`ericwanar.antigravity-tether`）**：
+  - 推出 **Antigravity Tether** Extension Pack，统一打包 `Antigravity Tether (Local)` 与 `Antigravity Tether (Remote)`，在 Remote-SSH 窗口中安装即可一键部署本机端与远端扩展。
+- **支持 VS Code Marketplace 与 Open VSX 发布**：
+  - 正式支持 VS Code Marketplace 发布并同步支持 Open VSX 发布，补充了主页、问题反馈地址与搜索关键词元数据，便于在扩展市场中直接检索。
+  - 优化扩展市场详情页展示，并在扩展详情页内嵌更新日志（Changelog）。
+
 ## [0.4.0] - 2027-01-01
 
 ### Highlights / 更新亮点
